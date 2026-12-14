@@ -33,6 +33,12 @@ public struct CodexThreadPage: Sendable {
 }
 
 extension CodexClient {
+    public func accountQuota() throws -> AccountQuota {
+        let server = try CodexAppServer(client: self, repository: FileManager.default.homeDirectoryForCurrentUser.path)
+        let result = try server.request("account/rateLimits/read")
+        return try AccountQuota.codex(from: JSONSerialization.data(withJSONObject: result))
+    }
+
     public func threads(repo: GitContext, cwd: String, cursor: String? = nil) throws -> CodexThreadPage {
         let folders = Set([repo.root, cwd].flatMap { path in
             [path, URL(fileURLWithPath: path).resolvingSymlinksInPath().path]
@@ -132,9 +138,11 @@ private final class CodexAppServer {
     deinit { close() }
 
     @discardableResult
-    func request(_ method: String, _ params: [String: Any]) throws -> [String: Any] {
+    func request(_ method: String, _ params: [String: Any]? = nil) throws -> [String: Any] {
         requestID += 1
-        try write(["method": method, "id": requestID, "params": params])
+        var message: [String: Any] = ["method": method, "id": requestID]
+        if let params { message["params"] = params }
+        try write(message)
         let deadline = DispatchTime.now() + .seconds(15)
         while true {
             let message = try nextMessage(before: deadline)

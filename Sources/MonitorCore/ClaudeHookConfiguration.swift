@@ -6,7 +6,12 @@ public struct ClaudeHookConfiguration: Sendable {
         case disconnected, connected, needsUpdate, disabled
     }
 
+    public enum QuotaStatus: Equatable, Sendable {
+        case disconnected, connected, needsUpdate, custom
+    }
+
     private static let managedArgument = "--agent-monitor-managed"
+    private static let quotaArgument = "--agent-monitor-claude-quota"
     private let file: URL
     private let helper: URL
     private let dataDirectory: String?
@@ -19,6 +24,30 @@ public struct ClaudeHookConfiguration: Sendable {
 
     public func status() throws -> Status {
         try status(in: read().settings)
+    }
+
+    public func quotaStatus() throws -> QuotaStatus {
+        quotaStatus(in: try read().settings)
+    }
+
+    public func setQuotaEnabled(_ enabled: Bool) throws {
+        let original = try read()
+        var settings = original.settings
+        let previous = quotaStatus(in: settings)
+        if enabled {
+            if previous == .connected { return }
+            guard previous != .custom else {
+                throw MonitorError("Claude Code’da özel bir durum satırı zaten tanımlı.")
+            }
+            guard FileManager.default.isExecutableFile(atPath: helper.path) else {
+                throw MonitorError("Kota yardımcı programı bulunamadı. Derlenen .app paketini aç.")
+            }
+            settings["statusLine"] = ["type": "command", "command": quotaCommand]
+        } else {
+            guard previous == .connected || previous == .needsUpdate else { return }
+            settings.removeValue(forKey: "statusLine")
+        }
+        try write(settings, replacing: original.bytes)
     }
 
     public func setConnected(_ connected: Bool) throws {
@@ -59,7 +88,10 @@ public struct ClaudeHookConfiguration: Sendable {
         if hooks.isEmpty { settings.removeValue(forKey: "hooks") }
         else { settings["hooks"] = hooks }
         if NSDictionary(dictionary: settings).isEqual(to: original.settings) { return }
+        try write(settings, replacing: original.bytes)
+    }
 
+    private func write(_ settings: [String: Any], replacing bytes: Data?) throws {
         let directory = file.deletingLastPathComponent()
         try FileManager.default.createDirectory(
             at: directory, withIntermediateDirectories: true,
@@ -72,10 +104,23 @@ public struct ClaudeHookConfiguration: Sendable {
         }
         defer { close(descriptor) }
         guard flock(descriptor, LOCK_EX | LOCK_NB) == 0,
-              try Self.existingData(at: file) == original.bytes else {
+              try Self.existingData(at: file) == bytes else {
             throw MonitorError("Claude Code ayarı değişiyor. Bağlantı işlemini tekrar dene.")
         }
         try Data((output + "\n").utf8).write(to: file, options: .atomic)
+    }
+
+    private var quotaCommand: String {
+        Self.command(helper: helper, dataDirectory: dataDirectory) + " " + Self.quotaArgument
+    }
+
+    private func quotaStatus(in settings: [String: Any]) -> QuotaStatus {
+        guard let line = settings["statusLine"] else { return .disconnected }
+        guard let setting = line as? [String: Any], setting["type"] as? String == "command",
+              let command = setting["command"] as? String, command.hasSuffix(" " + Self.quotaArgument) else {
+            return .custom
+        }
+        return command == quotaCommand ? .connected : .needsUpdate
     }
 
     private var handlerGroup: [String: Any] {

@@ -78,15 +78,26 @@ Varsayılan veritabanı `~/Library/Application Support/Agent Monitor/monitor.sql
 
 Gönderim kaydı, Codex CLI çağrısından önce atomik olarak ayrılır. Onaylanan review metni yerel CLI üzerinden mevcut Codex oturumuna gider.
 
+## Hesap kotası
+
+Robot simgesinden Agent Monitor’ü aç. **Kota** sekmesinde bir sağlayıcı seç. Kart, sağlayıcının döndürdüğü pencereyi, kalan yüzdeyi ve varsa sıfırlanma zamanını gösterir. Pencerenin süresi dolarsa kart yeni ölçümü bekler.
+
+- **Codex** ana hesap kotasını yerel App Server’dan okur. Ekran açıkken üç dakikada bir yeniler. **Kotayı yenile** düğmesi hemen sorgular. [Codex App Server kota çağrısı](https://learn.chatgpt.com/docs/app-server#6-rate-limits-chatgpt)
+- **Claude Code** desteklenen planlarda 5 saatlik ve haftalık kotayı Terminal’deki durum satırından alır. **Kota aktarımını aç** düğmesine bas. Terminal’de bir Claude yanıtının tamamlanmasını bekle. Özel durum satırı olan kullanıcılar hesap kotası ekranını açabilir. [Claude Code durum satırı](https://code.claude.com/docs/en/statusline#rate-limit-usage)
+- **Gemini** için CLI’daki `/stats model` yolunu ve Gemini API’nin AI Studio limit ekranını gösterir. [Gemini CLI kota bilgisi](https://geminicli.com/docs/get-started/#check-usage-and-quota), [Gemini API limitleri](https://ai.google.dev/gemini-api/docs/rate-limits)
+
+Kota yüzdeleri, hesap veya model kotası pencerelerine aittir. Program, oturum token sayısından hesap kotası türetmez.
+
 ## Geliştirme sırası
 
 | Dilim | Kapsam |
 | --- | --- |
-| Oturumlar ve hızlı aksiyonlar | Claude Code bağlantısı kullanıcı düzeyinde kurulur. Codex ve Gemini CLI bağdaştırıcıları, desteklenen istemcilerden aynı oturum görünümüne olay ekleyecek. |
-| Hesap kotası | Codex için App Server `account/rateLimits/read` kullanılacak. Claude Code’da desteklenen planlar için `statusLine` verisi değerlendirilecek. Otomatik ölçüm yoksa resmî kota ekranına bağlantı gösterilecek. Oturum token sayısı ayrı gösterilecek. |
-| Kontrollü iş akışları | Proje, tetikleyici ve izin kapsamını belirleyen bir kural olacak. Otomatik review, görev başına ayrı ve salt okunur bir Codex oturumunda çalışacak. |
+| 1. Oturum ve review | Claude Code oturumları, aksiyonlu bildirim, geçmiş Codex sohbeti seçimi ve yeni salt okunur review bu sürümde çalışır. |
+| 2. Kota ve görünüm | Robot simgesi ve sağlayıcı bazlı kota sekmesi hazır. Sonraki adım farklı hesap türleriyle canlı doğrulama ve Gemini CLI için programatik kota kaynağının değerlendirilmesi. |
+| 3. Sağlayıcı kapsamı | Codex ve Gemini CLI oturumlarını aynı listeye ekle. Aktif oturumdan kota görünümüne geçişi ekle. |
+| 4. Kontrollü iş akışları | Proje, tetikleyici ve izin kapsamını belirleyen kuralları ekle. Otomatik review’ı görev başına ayrı, salt okunur bir Codex oturumunda çalıştır. |
 
-Codex’in kullanıcı hook’ları Codex oturum takibi için bir giriş noktasıdır. Gemini CLI kendi oturum ve turn hook’larını sağlar. Her bağdaştırıcının desteklediği istemciler ayrıca doğrulanacak. [Codex hook’ları](https://learn.chatgpt.com/docs/hooks), [Gemini CLI hook’ları](https://geminicli.com/docs/hooks/), [Codex App Server](https://learn.chatgpt.com/docs/app-server)
+Codex’in kullanıcı hook’ları ve Gemini CLI’ın oturum hook’ları, üçüncü dilimin giriş noktalarıdır. [Codex hook’ları](https://learn.chatgpt.com/docs/hooks), [Gemini CLI hook’ları](https://geminicli.com/docs/hooks/)
 
 ## Yerel test
 

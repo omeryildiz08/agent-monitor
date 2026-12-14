@@ -91,7 +91,33 @@ public final class MonitorStore: Sendable {
                 table.add(column: "turnID", .text)
             }
         }
+        migrator.registerMigration("claude-account-quota") { db in
+            try db.create(table: "claudeQuota") { table in
+                table.primaryKey("id", .integer)
+                table.column("observedAt", .datetime).notNull()
+                table.column("snapshot", .blob).notNull()
+            }
+        }
         try migrator.migrate(db)
+    }
+
+    public func recordClaudeQuota(_ quota: AccountQuota) throws {
+        guard !quota.windows.isEmpty else { return }
+        let bytes = try JSONEncoder().encode(quota)
+        try db.write { db in
+            try db.execute(sql: """
+                INSERT INTO claudeQuota (id, observedAt, snapshot) VALUES (1, ?, ?)
+                ON CONFLICT (id) DO UPDATE SET observedAt = excluded.observedAt, snapshot = excluded.snapshot
+                WHERE excluded.observedAt >= claudeQuota.observedAt
+                """, arguments: [quota.observedAt, bytes])
+        }
+    }
+
+    public func claudeQuota() throws -> AccountQuota? {
+        try db.read { db in
+            guard let bytes = try Data.fetchOne(db, sql: "SELECT snapshot FROM claudeQuota WHERE id = 1") else { return nil }
+            return try JSONDecoder().decode(AccountQuota.self, from: bytes)
+        }
     }
 
     @discardableResult

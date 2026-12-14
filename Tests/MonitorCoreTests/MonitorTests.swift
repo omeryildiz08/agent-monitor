@@ -3,6 +3,51 @@ import MonitorCore
 import Testing
 
 struct MonitorTests {
+    @Test func quotaWindowsKeepProviderDurationsAndLatestClaudeSample() throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let store = try MonitorStore(directory: fixture.data)
+        let codex = try CodexClient(options: MonitorOptions(arguments: [
+            "--codex-cli", fixture.appServer(existingID: UUID(), newID: UUID()).path,
+        ])).accountQuota()
+        #expect(codex.windows.map(\.durationMinutes) == [300, 10_080])
+        #expect(codex.windows.map(\.remainingPercent) == [72, 25])
+        #expect(codex.windows[0].resetsAt == Date(timeIntervalSince1970: 1_900_000_000))
+
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let input = Data(#"{"rate_limits":{"five_hour":{"used_percentage":38.5,"resets_at":1900000000}},"context_window":{"used_percentage":99}}"#.utf8)
+        let claude = try AccountQuota.claude(from: input, observedAt: now)
+        #expect(claude.windows.map(\.remainingPercent) == [61.5])
+        #expect(claude.windows.map(\.durationMinutes) == [300])
+        let noQuota = try AccountQuota.claude(from: Data(#"{"context_window":{"used_percentage":99}}"#.utf8))
+        #expect(noQuota.windows.isEmpty)
+        try store.recordClaudeQuota(claude)
+        try store.recordClaudeQuota(noQuota)
+        try store.recordClaudeQuota(AccountQuota.claude(from: input, observedAt: now.addingTimeInterval(-20)))
+        #expect(try store.claudeQuota() == claude)
+        #expect(!claude.windows[0].hasCurrentValue(at: Date(timeIntervalSince1970: 1_900_000_000)))
+    }
+
+    @Test func claudeQuotaConnectionPreservesCustomStatusLine() throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let settings = fixture.root.appending(path: "settings.json")
+        let helper = try fixture.stub(receipt: UUID())
+        let connection = ClaudeHookConfiguration(file: settings, helper: helper)
+        #expect(try connection.quotaStatus() == .disconnected)
+        try connection.setQuotaEnabled(true)
+        #expect(try connection.quotaStatus() == .connected)
+        try connection.setQuotaEnabled(false)
+        #expect(try connection.quotaStatus() == .disconnected)
+
+        let custom = Data(#"{"statusLine":{"type":"command","command":"echo custom"}}"#.utf8)
+        try custom.write(to: settings)
+        #expect(try connection.quotaStatus() == .custom)
+        #expect(throws: MonitorError.self) { try connection.setQuotaEnabled(true) }
+        try connection.setQuotaEnabled(false)
+        #expect(try Data(contentsOf: settings) == custom)
+    }
+
     @Test func codexHistoryFiltersTheWorkspaceAndNewReviewStartsOnce() async throws {
         let fixture = try Fixture()
         defer { fixture.remove() }
@@ -261,6 +306,15 @@ private struct Fixture {
                 continue
             elif method == "initialize":
                 response = {}
+            elif method == "account/rateLimits/read":
+                assert "params" not in request
+                response = {
+                    "rateLimits": {"primary": {"usedPercent": 90, "windowDurationMins": 15}},
+                    "rateLimitsByLimitId": {"codex": {
+                        "primary": {"usedPercent": 28, "windowDurationMins": 300, "resetsAt": 1900000000},
+                        "secondary": {"usedPercent": 75, "windowDurationMins": 10080}
+                    }}
+                }
             elif method == "thread/list":
                 assert cwd in params["cwd"] and params["currentAccountOnly"]
                 response = {"data": []}

@@ -13,7 +13,7 @@ struct AgentMonitorApp: App {
                 .frame(width: 354)
         } label: {
             let attention = delegate.model.sessions.contains(where: \.canPrepareReview)
-            Image(systemName: attention ? "bell.badge" : "bell")
+            Image(nsImage: attention ? RobotMark.attentive : RobotMark.idle)
                 .accessibilityLabel(attention ? "Agent Monitor, yanıt hazır" : "Agent Monitor")
         }
         .menuBarExtraStyle(.window)

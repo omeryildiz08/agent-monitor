@@ -136,6 +136,29 @@ final class MonitorModel {
 
     func isSending(_ id: String) -> Bool { sending.contains(id) }
 
+    func codexAccountQuota() async throws -> AccountQuota {
+        let options = options
+        return try await Task.detached(priority: .utility) {
+            try CodexClient(options: options).accountQuota()
+        }.value
+    }
+
+    func claudeAccountQuota() throws -> AccountQuota? {
+        try store?.claudeQuota()
+    }
+
+    func claudeQuotaStatus() throws -> ClaudeHookConfiguration.QuotaStatus? {
+        try canConfigureClaude ? claudeConfiguration.quotaStatus() : nil
+    }
+
+    func setClaudeQuotaEnabled(_ enabled: Bool) async throws {
+        guard canConfigureClaude else { return }
+        let configuration = claudeConfiguration
+        try await Task.detached(priority: .userInitiated) {
+            try configuration.setQuotaEnabled(enabled)
+        }.value
+    }
+
     func codexThreads(repo: GitContext, cwd: String, cursor: String?) async throws -> CodexThreadPage {
         let options = options
         return try await Task.detached(priority: .userInitiated) {

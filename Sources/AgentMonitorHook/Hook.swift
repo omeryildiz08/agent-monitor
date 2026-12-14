@@ -12,6 +12,18 @@ enum Hook {
                 return
             }
             let input = FileHandle.standardInput.readDataToEndOfFile()
+            if process.arguments.contains("--agent-monitor-claude-quota") {
+                let quota = try AccountQuota.claude(from: input)
+                guard !quota.windows.isEmpty else { return }
+                let store = try MonitorStore(directory: options.dataDirectory)
+                try store.recordClaudeQuota(quota)
+                let labels = quota.windows.map { window in
+                    let period = window.durationMinutes == 300 ? "5 sa" : "7 gün"
+                    return "\(period) %\(Int(window.remainingPercent.rounded())) kaldı"
+                }
+                print(labels.joined(separator: " · "))
+                return
+            }
             guard let event = try ClaudeSessionEvent.decode(
                 input, entrypoint: process.environment["CLAUDE_CODE_ENTRYPOINT"]
             ) else { return }

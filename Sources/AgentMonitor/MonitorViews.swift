@@ -6,15 +6,18 @@ private let accent = Color(nsColor: .controlAccentColor)
 
 struct MonitorMenu: View {
     let model: MonitorModel
+    @State private var tab: Tab = .sessions
+
+    private enum Tab: Hashable { case sessions, quotas }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 10) {
-                Image(systemName: "bell.badge")
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(accent)
+                Image(nsImage: RobotMark.idle)
+                    .foregroundStyle(.teal)
                     .frame(width: 35, height: 35)
-                    .background(accent.opacity(0.12), in: .rect(cornerRadius: 10))
+                    .background(.teal.opacity(0.14), in: .rect(cornerRadius: 10))
+                    .accessibilityHidden(true)
                 Text("Agent Monitor").font(.system(size: 17, weight: .semibold))
                 Spacer()
                 Button {
@@ -27,6 +30,25 @@ struct MonitorMenu: View {
                 .accessibilityLabel("Çık")
             }
 
+            Picker("Görünüm", selection: $tab) {
+                Text("Oturumlar").tag(Tab.sessions)
+                Text("Kota").tag(Tab.quotas)
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+
+            if tab == .quotas {
+                QuotaView(model: model)
+            } else {
+                sessionsTab
+            }
+        }
+        .padding(16)
+        .task { model.refreshClaudeConnection() }
+    }
+
+    private var sessionsTab: some View {
+        VStack(alignment: .leading, spacing: 14) {
             if model.authorization == .notDetermined {
                 Button("Bildirimleri etkinleştir", systemImage: "bell", action: model.requestNotifications)
                     .buttonStyle(.bordered)
@@ -70,8 +92,6 @@ struct MonitorMenu: View {
                 }
             }
         }
-        .padding(16)
-        .task { model.refreshClaudeConnection() }
     }
 
     private var sessionRows: some View {
