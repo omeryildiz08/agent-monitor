@@ -1,0 +1,212 @@
+import Foundation
+import MonitorCore
+import Testing
+
+struct MonitorTests {
+    @Test func userConnectionPreservesExistingHooksAndRemovesOnlyItsOwn() throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let settings = fixture.root.appending(path: "claude/settings.json")
+        let helper = try fixture.stub(receipt: UUID())
+        let connection = ClaudeHookConfiguration(file: settings, helper: helper)
+        #expect(try connection.status() == .disconnected)
+        try connection.setConnected(true)
+        #expect(try connection.status() == .connected)
+        try connection.setConnected(false)
+
+        let existing = Data(#"{"theme":"dark","hooks":{"Stop":[{"hooks":[{"type":"command","command":"/usr/bin/true"}]}]}}"#.utf8)
+        try existing.write(to: settings)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: settings.path)
+        try connection.setConnected(true)
+        let connected = try Data(contentsOf: settings)
+        let mode = try FileManager.default.attributesOfItem(atPath: settings.path)[.posixPermissions] as? NSNumber
+        #expect(mode?.intValue == 0o600)
+        try connection.setConnected(true)
+        #expect(try Data(contentsOf: settings) == connected)
+        try connection.setConnected(false)
+        let restored = try #require(JSONSerialization.jsonObject(with: Data(contentsOf: settings)) as? NSDictionary)
+        let original = try #require(JSONSerialization.jsonObject(with: existing) as? [AnyHashable: Any])
+        #expect(restored.isEqual(to: original))
+
+        let malformed = Data("{ invalid".utf8)
+        try malformed.write(to: settings)
+        #expect(throws: MonitorError.self) { try connection.setConnected(true) }
+        #expect(try Data(contentsOf: settings) == malformed)
+    }
+
+    @Test func threeClaudeSessionsRemainIndependentAcrossTwoProjects() throws {
+        let first = try Fixture()
+        defer { first.remove() }
+        let second = try Fixture()
+        defer { second.remove() }
+        let store = try MonitorStore(directory: first.data)
+        let extraSession = UUID()
+        let time = Date(timeIntervalSince1970: 1_700_000_000)
+
+        func event(_ kind: String, _ id: UUID, _ repo: URL, _ entrypoint: String, _ timeOffset: Double) throws -> ClaudeSessionEvent {
+            let payload = try JSONSerialization.data(withJSONObject: [
+                "hook_event_name": kind, "session_id": id.uuidString, "cwd": repo.path,
+                "last_assistant_message": "Hazır.",
+            ])
+            return try #require(try ClaudeSessionEvent.decode(payload, entrypoint: entrypoint, now: time + timeOffset))
+        }
+
+        try store.ingest(event("SessionStart", first.session, first.repo, "claude-vscode", 0))
+        try store.ingest(event("SessionStart", extraSession, first.repo, "cli", 1))
+        try store.ingest(event("UserPromptSubmit", second.session, second.repo, "claude-vscode", 2))
+        let completed = try event("Stop", first.session, first.repo, "claude-vscode", 3)
+        try store.ingest(completed)
+        try store.ingest(event("UserPromptSubmit", first.session, first.repo, "claude-vscode", 4))
+        #expect(try !store.ingest(completed))
+        try store.ingest(event("SessionEnd", extraSession, first.repo, "sdk-cli", 5))
+        try store.ingest(event("Interrupt", second.session, second.repo, "claude-vscode", 6))
+        #expect(try !store.ingest(event("SessionStart", second.session, second.repo, "claude-vscode", 1)))
+
+        let sessions = try store.sessions()
+        #expect(sessions.count == 3)
+        #expect(Set(sessions.map(\.cwd)).count == 2)
+        let byID = Dictionary(uniqueKeysWithValues: sessions.map { ($0.id.nativeID, $0) })
+        let vscode = byID[first.session.uuidString.lowercased()]
+        #expect(vscode?.state == .running)
+        #expect(vscode?.latestResponse?.stop.id == completed.stop?.id)
+        let terminal = byID[extraSession.uuidString.lowercased()]
+        #expect(terminal?.state == .ended)
+        #expect(terminal?.surface == .terminal)
+        #expect(byID[second.session.uuidString.lowercased()]?.state == .interrupted)
+        #expect(try store.unnotified().count == 1)
+    }
+
+    @Test func stopFromHelperDeduplicatesByTurnWithoutStoringResponse() throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let text = "Özel yanıt içeriği"
+        let firstPayload = try fixture.payload(message: text)
+        let first = try #require(try ClaudeStop.decode(firstPayload))
+        let store = try MonitorStore(directory: fixture.data)
+        #expect(try store.ingest(first))
+        #expect(try !MonitorStore(directory: fixture.data).ingest(first))
+        let second = try #require(try ClaudeStop.decode(fixture.payload(message: text)))
+        #expect(first.id != second.id)
+        #expect(try store.ingest(second))
+        #expect(try store.recent().count == 2)
+        #expect(try store.unnotified().count == 2)
+        try store.markNotified(first.id)
+        #expect(try store.unnotified().map(\.id) == [second.id])
+        let serialized = try Data(contentsOf: fixture.data.appending(path: "monitor.sqlite"))
+        #expect(serialized.range(of: Data(text.utf8)) == nil)
+        #expect(first.vscodeURL?.absoluteString == "vscode://anthropic.claude-code/open?session=\(fixture.session.uuidString.lowercased())")
+        #expect(try ClaudeStop.decode(Data(#"{"hook_event_name":"SubagentStop"}"#.utf8)) == nil)
+    }
+
+    @Test func sendingConcurrentlyUsesOneClaimAndSeparatesDeliveryFromStart() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let store = try MonitorStore(directory: fixture.data)
+        let event = try #require(try ClaudeStop.decode(fixture.payload(message: "Bitti.")))
+        try store.ingest(event)
+        let stub = try fixture.stub(receipt: UUID())
+        let preview = try GitContext.read(in: fixture.repo.path)
+        let dispatch = ReviewDispatch(store: store, options: MonitorOptions(arguments: ["--codex-cli", stub.path]))
+        let target = UUID()
+        let sends = try await withThrowingTaskGroup(of: Bool.self, returning: [Bool].self) { group in
+            for _ in 0..<8 {
+                group.addTask { try dispatch.send(stop: event, target: target, preview: preview, scope: .workingTree) }
+            }
+            var results = [Bool]()
+            for try await sent in group { results.append(sent) }
+            return results
+        }
+        #expect(sends.count(where: { $0 }) == 1)
+        #expect(try String(contentsOf: fixture.repo.appending(path: "calls"), encoding: .utf8) == "call\n")
+        #expect(try store.activity(event.id)?.review?.state == .queued)
+        try store.confirm(event.id, state: .started)
+        #expect(try store.activity(event.id)?.review?.state == .queued)
+        try store.confirm(event.id, state: .visible)
+        #expect(try store.activity(event.id)?.review?.state == .visible)
+        try store.confirm(event.id, state: .started)
+        #expect(try store.activity(event.id)?.review?.state == .started)
+    }
+
+    @Test func staleGitPreviewAndAmbiguousReceiptDoNotCreateDuplicateRequests() throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let store = try MonitorStore(directory: fixture.data)
+        let event = try #require(try ClaudeStop.decode(fixture.payload(message: "Tamam.")))
+        try store.ingest(event)
+        let stub = try fixture.stub(receipt: UUID(), replyThread: UUID())
+        let dispatch = ReviewDispatch(store: store, options: MonitorOptions(arguments: ["--codex-cli", stub.path]))
+        let preview = try GitContext.read(in: fixture.repo.path)
+        try fixture.git("symbolic-ref", "HEAD", "refs/heads/other")
+        let target = UUID()
+        #expect(throws: MonitorError.self) {
+            try dispatch.send(stop: event, target: target, preview: preview, scope: .workingTree)
+        }
+        #expect(try store.activity(event.id)?.review == nil)
+        let current = try GitContext.read(in: fixture.repo.path)
+        #expect(try dispatch.send(stop: event, target: target, preview: current, scope: .workingTree))
+        #expect(try !dispatch.send(stop: event, target: target, preview: current, scope: .workingTree))
+        #expect(try store.activity(event.id)?.review?.state == .unknown)
+        #expect(try String(contentsOf: fixture.repo.appending(path: "calls"), encoding: .utf8) == "call\n")
+    }
+}
+
+private struct Fixture {
+    let root: URL
+    let repo: URL
+    let data: URL
+    let session = UUID()
+
+    init() throws {
+        root = FileManager.default.temporaryDirectory.appending(path: "agent-monitor-test-\(UUID())")
+        repo = root.appending(path: "review repo")
+        data = root.appending(path: "data")
+        try FileManager.default.createDirectory(at: repo, withIntermediateDirectories: true)
+        try git("init", "-q", "-b", "review-test")
+    }
+
+    func remove() { try? FileManager.default.removeItem(at: root) }
+
+    func git(_ arguments: String...) throws {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+        process.currentDirectoryURL = repo
+        process.arguments = arguments
+        try process.run()
+        process.waitUntilExit()
+        guard process.terminationStatus == 0 else { throw MonitorError("Test reposu oluşturulamadı.") }
+    }
+
+    func payload(message: String) throws -> Data {
+        let transcript = root.appending(path: "\(session.uuidString).jsonl")
+        let entries: [[String: Any]] = [
+            ["type": "user", "uuid": UUID().uuidString, "message": ["content": "Review örneği"]],
+            ["type": "user", "uuid": UUID().uuidString, "message": ["content": [["type": "tool_result"]]]],
+        ]
+        let jsonl = try entries.map { try JSONSerialization.data(withJSONObject: $0) }
+            .reduce(into: Data()) { buffer, line in buffer.append(line); buffer.append(10) }
+        try jsonl.write(to: transcript, options: .atomic)
+        return try JSONSerialization.data(withJSONObject: [
+            "hook_event_name": "Stop", "session_id": session.uuidString, "cwd": repo.path,
+            "transcript_path": transcript.path, "last_assistant_message": message,
+        ])
+    }
+
+    func stub(receipt: UUID, replyThread: UUID? = nil) throws -> URL {
+        let file = root.appending(path: "codex")
+        let target = replyThread?.uuidString ?? "$3"
+        let script = """
+        #!/bin/sh
+        set -eu
+        test "$1" = queue && test "$2" = --thread && test "$4" = --message
+        case "$5" in
+          'Agent Monitor · Review '*) ;;
+          *) exit 2 ;;
+        esac
+        printf 'call\\n' >> calls
+        printf 'Queued message %s for thread %s.\\n' '\(receipt.uuidString)' "\(target)"
+        """
+        try script.write(to: file, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: file.path)
+        return file
+    }
+}

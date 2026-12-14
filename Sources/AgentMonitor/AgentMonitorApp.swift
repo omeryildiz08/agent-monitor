@@ -1,0 +1,68 @@
+import AppKit
+import MonitorCore
+import SwiftUI
+import UserNotifications
+
+@main
+struct AgentMonitorApp: App {
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
+
+    var body: some Scene {
+        MenuBarExtra {
+            MonitorMenu(model: delegate.model)
+                .frame(width: 354)
+        } label: {
+            let attention = delegate.model.sessions.contains(where: \.canPrepareReview)
+            Image(systemName: attention ? "bell.badge" : "bell")
+                .accessibilityLabel(attention ? "Agent Monitor, yanıt hazır" : "Agent Monitor")
+        }
+        .menuBarExtraStyle(.window)
+    }
+}
+
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
+    let model = MonitorModel()
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        let center = UNUserNotificationCenter.current()
+        center.delegate = self
+        center.setNotificationCategories([
+            UNNotificationCategory(
+                identifier: "claude-stop",
+                actions: [
+                    UNNotificationAction(identifier: "prepare-review", title: "Codex’e gönder", options: .foreground),
+                    UNNotificationAction(identifier: "open-claude", title: "Oturumu aç", options: .foreground),
+                ],
+                intentIdentifiers: []
+            ),
+            UNNotificationCategory(
+                identifier: "claude-stop-id",
+                actions: [
+                    UNNotificationAction(identifier: "prepare-review", title: "Codex’e gönder", options: .foreground),
+                    UNNotificationAction(identifier: "copy-claude", title: "Oturum kimliğini kopyala", options: .foreground),
+                ],
+                intentIdentifiers: []
+            ),
+        ])
+        model.start()
+    }
+
+    nonisolated func userNotificationCenter(
+        _ center: UNUserNotificationCenter, willPresent notification: UNNotification
+    ) async -> UNNotificationPresentationOptions {
+        [.banner, .list, .sound]
+    }
+
+    nonisolated func userNotificationCenter(
+        _ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse
+    ) async {
+        let stopID = response.notification.request.identifier
+        switch response.actionIdentifier {
+        case "prepare-review": await model.openReview(stopID)
+        case "open-claude", "copy-claude", UNNotificationDefaultActionIdentifier:
+            await model.openOrCopyClaude(fromStop: stopID)
+        default: break
+        }
+    }
+}
