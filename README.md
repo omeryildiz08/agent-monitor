@@ -250,3 +250,7 @@ helper="$PWD/dist/Agent Monitor.app/Contents/Helpers/agent-monitor-hook"
 CLAUDE_CODE_ENTRYPOINT=claude-vscode "$helper" --data-dir "$smoke/data" < "$smoke/stop.json"
 open -n 'dist/Agent Monitor.app' --args --data-dir "$smoke/data"
 ```
+
+## Lisans
+
+[MIT](LICENSE)
