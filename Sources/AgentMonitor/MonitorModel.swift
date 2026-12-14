@@ -12,7 +12,7 @@ enum ReviewDestination {
 @MainActor
 @Observable
 final class MonitorModel {
-    static let reviewNoticePrefix = "review:"
+    nonisolated static let reviewNoticePrefix = "review:"
     private static let waitingNoticePrefix = "waiting:"
     private static let stalledNoticePrefix = "stalled:"
 
@@ -244,10 +244,34 @@ final class MonitorModel {
     }
 
     func reviewResult(_ review: StoredReview) async -> String? {
-        guard review.reviewer == .claude, let session = review.targetThreadID else { return nil }
+        guard review.hasReadableResult, let session = review.targetThreadID else { return nil }
+        let options = options
         return await Task.detached(priority: .userInitiated) {
-            ClaudeTranscript.lastResponse(session: session)
+            switch review.reviewer {
+            case .claude: ClaudeTranscript.lastResponse(session: session)
+            case .codex:
+                review.turnID.flatMap { try? CodexClient(options: options).response(thread: session, turn: $0) }
+            }
         }.value
+    }
+
+    /// Bulguları panoya alır ve asıl oturumu açar. Mesajı göndermek her zaman kullanıcıya kalır.
+    func forward(_ findings: String, review: StoredReview, to stop: ClaudeStop) -> String {
+        let message = review.forwardMessage(findings: findings)
+        copy(message)
+        guard stop.surface == .vscode,
+              let url = ClaudeStop.vscodeURL(sessionID: stop.sessionID.uuidString, prompt: message),
+              NSWorkspace.shared.open(url) else {
+            return "Mesaj panoda. Asıl Claude oturumuna yapıştırıp gönder."
+        }
+        return "VS Code’da oturum açılıyor. Mesaj kutusu boşsa ⌘V ile yapıştır, kontrol edip gönder."
+    }
+
+    /// Bildirimden gelen istek. VS Code dışındaki oturumlarda sonraki adımı review penceresi gösterir.
+    func forwardFindings(_ id: String) async {
+        guard let activity = activity(id), let review = activity.review, activity.stop.surface == .vscode,
+              let findings = await reviewResult(review) else { return openReview(id) }
+        _ = forward(findings, review: review, to: activity.stop)
     }
 
     func copySessionID(_ id: String) {

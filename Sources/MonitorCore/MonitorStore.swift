@@ -33,6 +33,21 @@ public struct StoredReview: Codable, FetchableRecord, PersistableRecord, Sendabl
     public var issue: String?
     public var reference: String { String(stopID.prefix(12)) }
     public var targetThreadID: UUID? { UUID(uuidString: targetID) }
+    /// Sonucu Agent Monitor’ün izlediği ve okuyabildiği tamamlanmış inceleme.
+    public var hasReadableResult: Bool { newThread && state == .completed }
+
+    public func forwardMessage(findings: String) -> String {
+        """
+        Bu oturumdaki değişiklikler ayrı bir \(reviewer.title) incelemesinden geçti. Review \(reference), branch \(branch), kapsam: \(scope.title).
+
+        Aşağıdaki bulguların her birini koda bakarak doğrula. Doğru olanları düzelt. Katılmadıklarını düzeltme, nedenini kısaca yaz. Bulguların dışında değişiklik yapma.
+
+        <review-bulgulari>
+        \(findings.trimmingCharacters(in: .whitespacesAndNewlines))
+        </review-bulgulari>
+        """
+    }
+
     public var canRetry: Bool { reviewer == .claude && (state == .failed || state == .unknown) }
 }
 

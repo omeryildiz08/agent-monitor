@@ -60,6 +60,17 @@ extension CodexClient {
         )
     }
 
+    /// İnceleme turunun son yanıtını Codex’in kendi kaydından okur.
+    public func response(thread: UUID, turn turnID: String) throws -> String? {
+        let server = try CodexAppServer(client: self, repository: FileManager.default.homeDirectoryForCurrentUser.path)
+        let reply = try server.request("thread/read", ["threadId": thread.uuidString.lowercased(), "includeTurns": true])
+        let turns = (reply["thread"] as? [String: Any])?["turns"] as? [[String: Any]] ?? []
+        let items = turns.first { $0["id"] as? String == turnID }?["items"] as? [[String: Any]] ?? []
+        let messages = items.filter { $0["type"] as? String == "agentMessage" }
+        let answer = messages.last { $0["phase"] as? String == "final_answer" } ?? messages.last
+        return (answer?["text"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+    }
+
     func runNewReview(
         message: String, repository: String, threadCreated: (UUID) throws -> Void,
         turnStarted: (String) throws -> Void

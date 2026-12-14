@@ -301,6 +301,7 @@ struct ReviewView: View {
     @State private var error: String?
     @State private var loading = false
     @State private var result: String?
+    @State private var forwarded: String?
 
     private var review: StoredReview? { model.activity(stop.id)?.review }
     private var destination: ReviewDestination? {
@@ -349,7 +350,8 @@ struct ReviewView: View {
             await loadThreads()
         }
         .task(id: review?.state) {
-            guard let review, review.state == .completed else { return result = nil }
+            forwarded = nil
+            guard let review, review.hasReadableResult else { return result = nil }
             result = await model.reviewResult(review)
         }
     }
@@ -483,7 +485,18 @@ struct ReviewView: View {
                 .frame(height: 260)
                 .padding(10)
                 .background(.primary.opacity(0.05), in: .rect(cornerRadius: 8))
-                Button("Sonucu kopyala", systemImage: "doc.on.doc") { model.copy(result) }
+                HStack {
+                    Button("Bulguları oturuma gönder", systemImage: "arrowshape.turn.up.left") {
+                        forwarded = model.forward(result, review: review, to: stop)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .help("Bulguları düzeltme isteğiyle birlikte asıl Claude oturumuna taşır. Mesajı sen gönderirsin.")
+                    Button("Sonucu kopyala", systemImage: "doc.on.doc") { model.copy(result) }
+                }
+                if let forwarded {
+                    Text(forwarded).font(.callout).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
 
             if review.reviewer == .claude {

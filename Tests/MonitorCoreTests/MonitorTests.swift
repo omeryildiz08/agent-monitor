@@ -137,6 +137,9 @@ struct MonitorTests {
         #expect(review?.turnID == "review-turn")
         #expect(review?.state == .completed)
         #expect(review?.receiptID == nil)
+        #expect(review?.hasReadableResult == true)
+        #expect(try client.response(thread: newID, turn: "review-turn") == "A.swift:1 hatalı.")
+        #expect(try client.response(thread: newID, turn: "baska-tur") == nil)
         #expect(try String(contentsOf: fixture.repo.appending(path: "calls"), encoding: .utf8) == "start\n")
     }
 
@@ -487,6 +490,18 @@ struct MonitorTests {
         #expect(review.state == .completed)
         #expect(review.targetThreadID == fork)
         #expect(review.turnID == fork.uuidString.lowercased())
+        #expect(review.hasReadableResult && !failed.hasReadableResult)
+
+        // Bulgular, asıl oturuma tek bir bağlantıyla ve bozulmadan ulaşır.
+        let findings = "  1. `a + b` & c=d %20 #1\n2. Türkçe ğüş?\n"
+        let message = review.forwardMessage(findings: findings)
+        #expect(message.contains("<review-bulgulari>\n1. `a + b` & c=d %20 #1\n2. Türkçe ğüş?\n</review-bulgulari>"))
+        #expect(message.contains(review.reference) && message.contains("Claude incelemesinden"))
+        let url = try #require(ClaudeStop.vscodeURL(sessionID: stop.sessionID.uuidString, prompt: message))
+        #expect(url.absoluteString.hasPrefix("vscode://anthropic.claude-code/open?session=\(stop.sessionID.uuidString.lowercased())&prompt="))
+        #expect(url.fragment == nil && url.query(percentEncoded: true)?.contains("+") == false)
+        let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems
+        #expect(items?.count == 2 && items?.last?.value == message)
         try store.discardFailedReview(stop.id)
         #expect(try store.unnotifiedClaudeReviews().map(\.id) == [stop.id])
         try store.markReviewNotified(stop.id)
@@ -808,6 +823,16 @@ private struct Fixture {
                         {"id": "\(existingID)", "cwd": cwd, "name": " Önceki    inceleme ", "updatedAt": 42},
                         {"id": "\(UUID())", "cwd": "/another-workspace", "name": "Başka proje", "updatedAt": 43}
                     ], "nextCursor": "older"}
+            elif method == "thread/read":
+                assert params == {"threadId": "\(newID.uuidString.lowercased())", "includeTurns": True}
+                response = {"thread": {"turns": [
+                    {"id": "review-turn", "items": [
+                        {"type": "userMessage"},
+                        {"type": "agentMessage", "phase": "final_answer", "text": "A.swift:1 hatalı."},
+                        {"type": "agentMessage", "phase": "commentary", "text": "Ara not"}
+                    ]},
+                    {"id": "sonraki", "items": [{"type": "agentMessage", "phase": "final_answer", "text": "Başka yanıt"}]}
+                ]}}
             elif method == "thread/start":
                 assert params["cwd"] == cwd and params["sandbox"] == "read-only"
                 assert params["approvalPolicy"] == "never"

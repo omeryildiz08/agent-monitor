@@ -146,12 +146,16 @@ public struct ClaudeStop: Sendable {
 
     public var vscodeURL: URL? { Self.vscodeURL(sessionID: sessionID.uuidString) }
 
-    public static func vscodeURL(sessionID: String) -> URL? {
+    /// `prompt` mesaj kutusuna yazılır, gönderilmez. Uzantı, sohbet zaten açıksa metni uygulamaz.
+    public static func vscodeURL(sessionID: String, prompt: String? = nil) -> URL? {
         var parts = URLComponents()
         parts.scheme = "vscode"
         parts.host = "anthropic.claude-code"
         parts.path = "/open"
         parts.queryItems = [URLQueryItem(name: "session", value: sessionID.lowercased())]
+            + (prompt.map { [URLQueryItem(name: "prompt", value: $0)] } ?? [])
+        // URLComponents artı işaretini kodlamaz. Uzantı onu boşluk sanabilir.
+        parts.percentEncodedQuery = parts.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
         return parts.url
     }
 }

@@ -63,6 +63,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             UNNotificationCategory(
                 identifier: "claude-review-done",
                 actions: [
+                    UNNotificationAction(identifier: "forward-findings", title: "Bulguları oturuma gönder", options: .foreground),
                     UNNotificationAction(identifier: "show-review", title: "Sonucu göster", options: .foreground),
                 ],
                 intentIdentifiers: []
@@ -85,7 +86,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         if category == "agent-waiting" || category == "claude-review-done" {
             guard response.actionIdentifier != UNNotificationDismissActionIdentifier else { return }
             if category == "agent-waiting" { await model.openSession(notice: stopID) }
-            else { await model.openReview(String(stopID.dropFirst(MonitorModel.reviewNoticePrefix.count))) }
+            else {
+                let id = String(stopID.dropFirst(MonitorModel.reviewNoticePrefix.count))
+                if response.actionIdentifier == "forward-findings" { await model.forwardFindings(id) }
+                else { await model.openReview(id) }
+            }
             return
         }
         if category == "codex-stop" {

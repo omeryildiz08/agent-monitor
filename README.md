@@ -59,6 +59,12 @@ Agent Monitor, oturumu `--fork-session` ile kopyalar. Subagent önceki konuşman
 
 Satır **Claude inceliyor**, **Review tamamlandı** veya **Review hatası** durumunu gösterir. Bitince bildirim gelir. **Review ayrıntıları** sonucu gösterir. Tamamlanmayan incelemeyi **Yeniden dene** ile tekrar başlatabilirsin.
 
+#### Bulguları asıl oturuma gönder
+
+Claude subagent veya yeni Codex sohbetindeki inceleme bitince **Review ayrıntıları** penceresinde **Bulguları oturuma gönder** düğmesine bas. Claude incelemesinde aynı eylem bildirimde de bulunur.
+
+Agent Monitor bulguları bir düzeltme isteğine ekler, panoya kopyalar ve asıl Claude oturumunu VS Code’da açar. Önce projenin VS Code penceresini öne getir. Sohbet kapalıysa mesaj kutuya hazır yazılır. Sohbet zaten açıksa uzantı metni uygulamaz, ⌘V ile yapıştır. Mesajı her durumda sen gönderirsin. Terminal oturumlarında metni panodan yapıştır. [VS Code bağlantısı](https://code.claude.com/docs/en/vs-code-settings#launch-a-vs-code-tab-from-other-tools)
+
 Agent Monitor, VS Code’daki en yeni Claude Code uzantısının CLI dosyasını, yoksa yaygın kurulum yollarını kullanır. Başka kurulum için `--claude-cli /mutlak/yol/claude` ver.
 
 ### Codex’e review gönder
