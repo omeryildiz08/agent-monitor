@@ -2,7 +2,7 @@
 
 Agent Monitor, Apple Silicon Mac’te yerel agent oturumlarını tek menüde toplar. Oturumları agent sağlayıcısı ve oturum kimliğiyle ayırır. Çalışma klasörünü ve varsa Git reposunu bağlam olarak gösterir.
 
-Bu sürüm, Claude Code’un VS Code ve Terminal oturumlarını izler. Kullanıcı onayından sonra açık bir Codex sohbetine yerel CLI ile review isteği bırakır.
+Bu sürüm yerel Claude Code ve Codex oturumlarını izler. Kullanıcı onayından sonra açık bir Codex sohbetine yerel CLI ile review isteği bırakır.
 
 ## Derle ve bağla
 
@@ -21,6 +21,19 @@ open 'dist/Agent Monitor.app'
 Bağlantı, Claude Code’un kullanıcı ayarındaki `~/.claude/settings.json` dosyasına Agent Monitor hook’larını ekler. Uygulama mutlak bir `CLAUDE_CONFIG_DIR` ile açılmışsa o dizindeki ayarı kullanır. **Bağlantıyı kaldır** yalnızca Agent Monitor’ün hook’larını çıkarır. Taşınan uygulama için menüde **Bağlantıyı güncelle** seçeneğini kullan. [Claude Code ayar kapsamları](https://code.claude.com/docs/en/settings#compare-the-scope-of-each-settings-file)
 
 Bağlantıyı kurduktan sonra Claude Code’da yeni bir oturum aç veya mevcut oturuma yeni bir mesaj gönder. Menü son gözlenen olayı gösterir. Claude beklenmedik biçimde kapanırsa son durum yeni bir olay gelene kadar kalabilir. macOS bildirim izni, menüdeki oturum listesini etkilemez.
+
+### Codex’i bağla
+
+1. **Oturumlar** sekmesinde Codex satırındaki **Bu Mac’e bağla** düğmesine bas.
+2. Terminal’de aynı kullanıcı ayarını kullanan Codex’i aç.
+3. `/hooks` ekranında Agent Monitor’ün beş komutunu incele ve onayla.
+4. VS Code veya Terminal’de yeni bir Codex sohbeti aç.
+5. Herhangi bir kullanıcı isteği gönder.
+6. Agent Monitor’de Codex oturumunu ve yanıt tamamlanınca gelen bildirimi kontrol et.
+
+Agent Monitor hook’ları `$CODEX_HOME/hooks.json` dosyasına ekler. `CODEX_HOME` tanımlıysa uygulamayı aynı değerle aç. Varsayılan yol `~/.codex/hooks.json` dosyasıdır. Daha önce açık olan Codex istemcisi ayarı yüklemezse istemciyi yeniden aç. Codex, değişen hook komutları için yeniden onay isteyebilir. [Codex hook kurulumu ve güven onayı](https://learn.chatgpt.com/docs/hooks#review-and-trust-hooks)
+
+Normal Codex sohbetleri de **Çalışıyor**, **Yanıt hazır**, **Kesildi** ve **Oturum kapandı** durumlarını gönderir. Codex yanıtı tamamlandığında ilgili bildirimin eyleminden sohbeti VS Code’da açabilirsin.
 
 ## Geçici Git reposunda canlı doğrula
 
@@ -66,7 +79,7 @@ Agent Monitor, kurulu VS Code uzantılarındaki en yeni ARM64 Codex CLI dosyası
 
 ## Durumlar ve yerel veri
 
-- **Çalışıyor** Claude Code bir kullanıcı isteği alınca görünür.
+- **Çalışıyor** Claude Code veya Codex bir kullanıcı isteği alınca görünür.
 - **Yanıt hazır** ana oturumdaki bir yanıt turu tamamlanınca görünür.
 - **Kesildi**, **Hata** ve **Oturum kapandı** ilgili hook olaylarıyla görünür.
 - **Kuyruğa alındı** Codex CLI seçilen sohbet için bir kuyruk kaydı döndürünce görünür.
@@ -74,7 +87,7 @@ Agent Monitor, kurulu VS Code uzantılarındaki en yeni ARM64 Codex CLI dosyası
 - **Review tamamlandı** yeni sohbetin inceleme turu tamamlandığında görünür.
 - **Teslimat belirsiz** kuyruk onayı doğrulanamadığında görünür. Codex sohbetini kontrol et.
 
-Varsayılan veritabanı `~/Library/Application Support/Agent Monitor/monitor.sqlite` yolundadır. Hook’lar oturum kimliğini, çalışma klasörünü, istemciyi, olay türünü ve zamanı işler. Yanıt metni ve kullanıcı isteği veritabanına yazılmaz. Aynı Stop olayını birleştirmek için yanıtın SHA-256 parmak izi ve varsa kullanıcı turu kimliği kullanılır. Oturum kimliği, aynı çalışma klasöründeki oturumları birbirinden ayırır. [Claude Code olayları](https://code.claude.com/docs/en/hooks#hook-lifecycle)
+Varsayılan veritabanı `~/Library/Application Support/Agent Monitor/monitor.sqlite` yolundadır. Hook’lar oturum kimliğini, çalışma klasörünü, istemciyi, olay türünü ve zamanı işler. Yanıt metni ve kullanıcı isteği veritabanına yazılmaz. Claude Stop tekrarlarını yanıt parmak izi ve varsa kullanıcı turu kimliği ayırır. Codex Stop tekrarlarını oturum ve tur kimliğiyle birleştirir. Oturum kimliği, aynı çalışma klasöründeki oturumları birbirinden ayırır. [Claude Code olayları](https://code.claude.com/docs/en/hooks#hook-lifecycle)
 
 Gönderim kaydı, Codex CLI çağrısından önce atomik olarak ayrılır. Onaylanan review metni yerel CLI üzerinden mevcut Codex oturumuna gider.
 
@@ -94,10 +107,10 @@ Kota yüzdeleri, hesap veya model kotası pencerelerine aittir. Program, oturum 
 | --- | --- |
 | 1. Oturum ve review | Claude Code oturumları, aksiyonlu bildirim, geçmiş Codex sohbeti seçimi ve yeni salt okunur review bu sürümde çalışır. |
 | 2. Kota ve görünüm | Robot simgesi ve sağlayıcı bazlı kota sekmesi hazır. Sonraki adım farklı hesap türleriyle canlı doğrulama ve Gemini CLI için programatik kota kaynağının değerlendirilmesi. |
-| 3. Sağlayıcı kapsamı | Codex ve Gemini CLI oturumlarını aynı listeye ekle. Aktif oturumdan kota görünümüne geçişi ekle. |
+| 3. Sağlayıcı kapsamı | Codex oturumları aynı listede görünür. Gemini CLI oturumlarını ve aktif oturumdan kota görünümüne geçişi ekle. |
 | 4. Kontrollü iş akışları | Proje, tetikleyici ve izin kapsamını belirleyen kuralları ekle. Otomatik review’ı görev başına ayrı, salt okunur bir Codex oturumunda çalıştır. |
 
-Codex’in kullanıcı hook’ları ve Gemini CLI’ın oturum hook’ları, üçüncü dilimin giriş noktalarıdır. [Codex hook’ları](https://learn.chatgpt.com/docs/hooks), [Gemini CLI hook’ları](https://geminicli.com/docs/hooks/)
+Gemini CLI, üçüncü dilimdeki bağlantı için oturum hook’ları sağlar. [Gemini CLI hook’ları](https://geminicli.com/docs/hooks/)
 
 ## Yerel test
 

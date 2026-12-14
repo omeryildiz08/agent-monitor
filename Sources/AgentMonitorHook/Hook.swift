@@ -12,6 +12,16 @@ enum Hook {
                 return
             }
             let input = FileHandle.standardInput.readDataToEndOfFile()
+            if process.arguments.contains("--agent-monitor-codex") {
+                if let event = try CodexSessionEvent.decode(
+                    input, originator: process.environment["CODEX_INTERNAL_ORIGINATOR_OVERRIDE"]
+                ) {
+                    let store = try MonitorStore(directory: options.dataDirectory)
+                    try store.ingest(event)
+                }
+                print("{}")
+                return
+            }
             if process.arguments.contains("--agent-monitor-claude-quota") {
                 let quota = try AccountQuota.claude(from: input)
                 guard !quota.windows.isEmpty else { return }

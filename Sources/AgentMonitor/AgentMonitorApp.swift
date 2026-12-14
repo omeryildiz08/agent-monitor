@@ -12,7 +12,7 @@ struct AgentMonitorApp: App {
             MonitorMenu(model: delegate.model)
                 .frame(width: 354)
         } label: {
-            let attention = delegate.model.sessions.contains(where: \.canPrepareReview)
+            let attention = delegate.model.sessions.contains(where: \.hasReadyResponse)
             Image(nsImage: attention ? RobotMark.attentive : RobotMark.idle)
                 .accessibilityLabel(attention ? "Agent Monitor, yanıt hazır" : "Agent Monitor")
         }
@@ -44,6 +44,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
                 ],
                 intentIdentifiers: []
             ),
+            UNNotificationCategory(
+                identifier: "codex-stop",
+                actions: [
+                    UNNotificationAction(identifier: "open-codex", title: "Codex sohbetini aç", options: .foreground),
+                ],
+                intentIdentifiers: []
+            ),
         ])
         model.start()
     }
@@ -58,6 +65,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         _ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse
     ) async {
         let stopID = response.notification.request.identifier
+        if response.notification.request.content.categoryIdentifier == "codex-stop" {
+            if response.actionIdentifier == "open-codex" || response.actionIdentifier == UNNotificationDefaultActionIdentifier {
+                await model.openCodexCompletion(stopID)
+            }
+            return
+        }
         switch response.actionIdentifier {
         case "prepare-review": await model.openReview(stopID)
         case "open-claude", "copy-claude", UNNotificationDefaultActionIdentifier:

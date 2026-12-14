@@ -3,6 +3,64 @@ import MonitorCore
 import Testing
 
 struct MonitorTests {
+    @Test func codexConnectionManagesOnlyItsLocalHooks() throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let settings = fixture.root.appending(path: "hooks.json")
+        let helper = try fixture.stub(receipt: UUID())
+        let connection = CodexHookConfiguration(file: settings, helper: helper, dataDirectory: fixture.data.path)
+        let custom = Data(#"{"description":"Kullanıcı hook’u","hooks":{"Stop":[{"hooks":[{"type":"command","command":"/usr/bin/true"}]}]}}"#.utf8)
+        try custom.write(to: settings)
+        #expect(try connection.status() == .disconnected)
+        try connection.setConnected(true)
+        #expect(try connection.status() == .installed)
+        let installed = try Data(contentsOf: settings)
+        try connection.setConnected(true)
+        #expect(try Data(contentsOf: settings) == installed)
+        try connection.setConnected(false)
+        let restored = try #require(JSONSerialization.jsonObject(with: Data(contentsOf: settings)) as? NSDictionary)
+        let original = try #require(JSONSerialization.jsonObject(with: custom) as? [AnyHashable: Any])
+        #expect(restored.isEqual(to: original))
+    }
+
+    @Test func codexTurnIsTrackedApartFromClaudeReviewAndNotifiedOnce() throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let store = try MonitorStore(directory: fixture.data)
+        let claude = try #require(try ClaudeStop.decode(fixture.payload(message: "Claude hazır.")))
+        try store.ingest(claude)
+
+        func event(_ name: String, seconds: TimeInterval) throws -> CodexSessionEvent {
+            let bytes = try JSONSerialization.data(withJSONObject: [
+                "hook_event_name": name, "session_id": claude.sessionID.uuidString, "turn_id": "codex-turn",
+                "cwd": fixture.repo.path, "prompt": "Saklanmayan istek.",
+            ])
+            return try #require(try CodexSessionEvent.decode(
+                bytes, originator: "codex_vscode", now: claude.receivedAt.addingTimeInterval(seconds)
+            ))
+        }
+
+        try store.ingest(event("UserPromptSubmit", seconds: 1))
+        #expect(try store.sessions().first(where: { $0.id.provider == .codex })?.state == .running)
+        try store.ingest(event("Stop", seconds: 2))
+        #expect(try !store.ingest(event("Stop", seconds: 3)))
+        try store.ingest(event("UserPromptSubmit", seconds: 4))
+        try store.ingest(event("Stop", seconds: 5))
+        let sessions = try store.sessions()
+        let codex = sessions.first(where: { $0.id.provider == .codex })
+        #expect(sessions.count == 2)
+        #expect(codex?.state == .responseReady)
+        #expect(codex?.surface == .vscode)
+        #expect(codex?.canPrepareReview == false)
+        #expect(sessions.first(where: { $0.id.provider == .claude })?.canPrepareReview == true)
+        let events = try store.unnotifiedCodex()
+        #expect(events.count == 1)
+        let pending = try #require(events.first)
+        #expect(try store.codexCompletion(pending.id)?.sessionID == claude.sessionID.uuidString.lowercased())
+        try store.markCodexNotified(pending.id)
+        #expect(try store.unnotifiedCodex().isEmpty)
+    }
+
     @Test func quotaWindowsKeepProviderDurationsAndLatestClaudeSample() throws {
         let fixture = try Fixture()
         defer { fixture.remove() }

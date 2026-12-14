@@ -19,10 +19,12 @@ final class MonitorModel {
 
     private(set) var sessions: [AgentSession] = []
     private(set) var claudeConnection: ClaudeHookConfiguration.Status?
+    private(set) var codexConnection: CodexHookConfiguration.Status?
     private(set) var changingConnection = false
+    private(set) var changingCodexConnection = false
     private(set) var authorization: UNAuthorizationStatus = .notDetermined
     var feedback: String?
-    var canConfigureClaude: Bool { !options.usesCustomDataDirectory }
+    var canConfigureProviders: Bool { !options.usesCustomDataDirectory }
 
     private var claudeConfiguration: ClaudeHookConfiguration {
         let fm = FileManager.default
@@ -31,6 +33,13 @@ final class MonitorModel {
         } ?? fm.homeDirectoryForCurrentUser.appending(path: ".claude", directoryHint: .isDirectory)
         return ClaudeHookConfiguration(
             file: directory.appending(path: "settings.json"),
+            helper: Bundle.main.bundleURL.appending(path: "Contents/Helpers/agent-monitor-hook")
+        )
+    }
+
+    private var codexConfiguration: CodexHookConfiguration {
+        CodexHookConfiguration(
+            file: CodexHookConfiguration.home.appending(path: "hooks.json"),
             helper: Bundle.main.bundleURL.appending(path: "Contents/Helpers/agent-monitor-hook")
         )
     }
@@ -64,7 +73,7 @@ final class MonitorModel {
     }
 
     func refreshClaudeConnection() {
-        guard canConfigureClaude else { return }
+        guard canConfigureProviders else { return }
         do { claudeConnection = try claudeConfiguration.status() }
         catch {
             claudeConnection = nil
@@ -73,7 +82,7 @@ final class MonitorModel {
     }
 
     func setClaudeConnected(_ connect: Bool) {
-        guard canConfigureClaude, !changingConnection else { return }
+        guard canConfigureProviders, !changingConnection else { return }
         changingConnection = true
         let configuration = claudeConfiguration
         Task {
@@ -84,6 +93,33 @@ final class MonitorModel {
                 }.value
                 feedback = nil
                 refreshClaudeConnection()
+            } catch {
+                feedback = error.localizedDescription
+            }
+        }
+    }
+
+    func refreshCodexConnection() {
+        guard canConfigureProviders else { return }
+        do { codexConnection = try codexConfiguration.status() }
+        catch {
+            codexConnection = nil
+            feedback = error.localizedDescription
+        }
+    }
+
+    func setCodexConnected(_ connect: Bool) {
+        guard canConfigureProviders, !changingCodexConnection else { return }
+        changingCodexConnection = true
+        let configuration = codexConfiguration
+        Task {
+            defer { changingCodexConnection = false }
+            do {
+                try await Task.detached(priority: .userInitiated) {
+                    try configuration.setConnected(connect)
+                }.value
+                feedback = nil
+                refreshCodexConnection()
             } catch {
                 feedback = error.localizedDescription
             }
@@ -148,11 +184,11 @@ final class MonitorModel {
     }
 
     func claudeQuotaStatus() throws -> ClaudeHookConfiguration.QuotaStatus? {
-        try canConfigureClaude ? claudeConfiguration.quotaStatus() : nil
+        try canConfigureProviders ? claudeConfiguration.quotaStatus() : nil
     }
 
     func setClaudeQuotaEnabled(_ enabled: Bool) async throws {
-        guard canConfigureClaude else { return }
+        guard canConfigureProviders else { return }
         let configuration = claudeConfiguration
         try await Task.detached(priority: .userInitiated) {
             try configuration.setQuotaEnabled(enabled)
@@ -170,6 +206,15 @@ final class MonitorModel {
         guard let url = CodexThread.vscodeURL(for: threadID), NSWorkspace.shared.open(url) else {
             feedback = "Codex sohbeti açılamadı. VS Code penceresindeki Codex geçmişini kontrol et."
             return
+        }
+    }
+
+    func openCodexCompletion(_ id: String) {
+        guard let completion = try? store?.codexCompletion(id) else { return }
+        if let uuid = UUID(uuidString: completion.sessionID) {
+            openCodex(threadID: uuid)
+        } else {
+            copySessionID(completion.sessionID)
         }
     }
 
@@ -213,6 +258,15 @@ final class MonitorModel {
                 content.sound = .default
                 try await center.add(UNNotificationRequest(identifier: event.id, content: content, trigger: nil))
                 try store.markNotified(event.id)
+            }
+            for event in try store.unnotifiedCodex() {
+                let content = UNMutableNotificationContent()
+                content.title = "Codex yanıtı hazır"
+                content.body = "\(event.projectName) · Oturum \(event.sessionID.prefix(8))"
+                content.categoryIdentifier = "codex-stop"
+                content.sound = .default
+                try await center.add(UNNotificationRequest(identifier: event.id, content: content, trigger: nil))
+                try store.markCodexNotified(event.id)
             }
         } catch {
             feedback = "Bildirim gönderilemedi. \(error.localizedDescription)"

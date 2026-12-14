@@ -1,4 +1,3 @@
-import Darwin
 import Foundation
 
 public struct ClaudeHookConfiguration: Sendable {
@@ -12,26 +11,26 @@ public struct ClaudeHookConfiguration: Sendable {
 
     private static let managedArgument = "--agent-monitor-managed"
     private static let quotaArgument = "--agent-monitor-claude-quota"
-    private let file: URL
+    private let file: HookSettingsFile
     private let helper: URL
     private let dataDirectory: String?
 
     public init(file: URL, helper: URL, dataDirectory: String? = nil) {
-        self.file = file.resolvingSymlinksInPath()
+        self.file = HookSettingsFile(file)
         self.helper = helper
         self.dataDirectory = dataDirectory
     }
 
     public func status() throws -> Status {
-        try status(in: read().settings)
+        try status(in: file.read().settings)
     }
 
     public func quotaStatus() throws -> QuotaStatus {
-        quotaStatus(in: try read().settings)
+        quotaStatus(in: try file.read().settings)
     }
 
     public func setQuotaEnabled(_ enabled: Bool) throws {
-        let original = try read()
+        let original = try file.read()
         var settings = original.settings
         let previous = quotaStatus(in: settings)
         if enabled {
@@ -47,11 +46,11 @@ public struct ClaudeHookConfiguration: Sendable {
             guard previous == .connected || previous == .needsUpdate else { return }
             settings.removeValue(forKey: "statusLine")
         }
-        try write(settings, replacing: original.bytes)
+        try file.write(settings, replacing: original.bytes)
     }
 
     public func setConnected(_ connected: Bool) throws {
-        let original = try read()
+        let original = try file.read()
         let previous = try status(in: original.settings)
         if connected {
             guard previous != .disabled else {
@@ -88,30 +87,11 @@ public struct ClaudeHookConfiguration: Sendable {
         if hooks.isEmpty { settings.removeValue(forKey: "hooks") }
         else { settings["hooks"] = hooks }
         if NSDictionary(dictionary: settings).isEqual(to: original.settings) { return }
-        try write(settings, replacing: original.bytes)
-    }
-
-    private func write(_ settings: [String: Any], replacing bytes: Data?) throws {
-        let directory = file.deletingLastPathComponent()
-        try FileManager.default.createDirectory(
-            at: directory, withIntermediateDirectories: true,
-            attributes: [.posixPermissions: 0o700]
-        )
-        let output = try Self.json(settings)
-        let descriptor = open(directory.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
-        guard descriptor >= 0 else {
-            throw MonitorError("Claude Code kullanıcı ayarının klasörü açılamadı.")
-        }
-        defer { close(descriptor) }
-        guard flock(descriptor, LOCK_EX | LOCK_NB) == 0,
-              try Self.existingData(at: file) == bytes else {
-            throw MonitorError("Claude Code ayarı değişiyor. Bağlantı işlemini tekrar dene.")
-        }
-        try Data((output + "\n").utf8).write(to: file, options: .atomic)
+        try file.write(settings, replacing: original.bytes)
     }
 
     private var quotaCommand: String {
-        Self.command(helper: helper, dataDirectory: dataDirectory) + " " + Self.quotaArgument
+        HookSettingsFile.command(helper: helper, dataDirectory: dataDirectory) + " " + Self.quotaArgument
     }
 
     private func quotaStatus(in settings: [String: Any]) -> QuotaStatus {
@@ -124,7 +104,7 @@ public struct ClaudeHookConfiguration: Sendable {
     }
 
     private var handlerGroup: [String: Any] {
-        let command = Self.command(helper: helper, dataDirectory: dataDirectory) + " " + Self.managedArgument
+        let command = HookSettingsFile.command(helper: helper, dataDirectory: dataDirectory) + " " + Self.managedArgument
         let handler: [String: Any] = ["type": "command", "command": command, "timeout": 5]
         return ["hooks": [handler]]
     }
@@ -146,15 +126,6 @@ public struct ClaudeHookConfiguration: Sendable {
         return anyManaged ? .needsUpdate : .disconnected
     }
 
-    private func read() throws -> (settings: [String: Any], bytes: Data?) {
-        let data = try Self.existingData(at: file)
-        guard let data else { return ([:], nil) }
-        guard let settings = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
-            throw MonitorError("Claude Code kullanıcı ayarı okunamadı. settings.json biçimini kontrol et.")
-        }
-        return (settings, data)
-    }
-
     private func hookDictionary(in settings: [String: Any]) throws -> [String: Any] {
         guard let value = settings["hooks"] else { return [:] }
         guard let hooks = value as? [String: Any] else {
@@ -171,11 +142,6 @@ public struct ClaudeHookConfiguration: Sendable {
         return groups
     }
 
-    private static func existingData(at file: URL) throws -> Data? {
-        do { return try Data(contentsOf: file) }
-        catch let error as CocoaError where error.code == .fileReadNoSuchFile { return nil }
-    }
-
     private static func hasManagedHandler(_ group: [String: Any]) -> Bool {
         (group["hooks"] as? [[String: Any]])?.contains(where: isManaged) == true
     }
@@ -183,19 +149,5 @@ public struct ClaudeHookConfiguration: Sendable {
     private static func isManaged(_ handler: [String: Any]) -> Bool {
         handler["type"] as? String == "command" &&
             (handler["command"] as? String)?.hasSuffix(" " + managedArgument) == true
-    }
-
-    private static func command(helper: URL, dataDirectory: String?) -> String {
-        var arguments = [helper.path]
-        if let dataDirectory { arguments += ["--data-dir", dataDirectory] }
-        return arguments.map { "'" + $0.replacingOccurrences(of: "'", with: "'\"'\"'") + "'" }
-            .joined(separator: " ")
-    }
-
-    private static func json(_ object: [String: Any]) throws -> String {
-        let data = try JSONSerialization.data(
-            withJSONObject: object, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
-        )
-        return String(decoding: data, as: UTF8.self)
     }
 }

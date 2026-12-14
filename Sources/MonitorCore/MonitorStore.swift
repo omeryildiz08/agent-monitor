@@ -98,6 +98,17 @@ public final class MonitorStore: Sendable {
                 table.column("snapshot", .blob).notNull()
             }
         }
+        migrator.registerMigration("codex-sessions") { db in
+            try db.alter(table: "agentSessions") { $0.add(column: "turnID", .text) }
+            try db.create(table: "codexCompletions") { table in
+                table.primaryKey("id", .text)
+                table.column("sessionID", .text).notNull()
+                table.column("cwd", .text).notNull()
+                table.column("surface", .text).notNull()
+                table.column("observedAt", .datetime).notNull()
+                table.column("notifiedAt", .datetime)
+            }
+        }
         try migrator.migrate(db)
     }
 
@@ -143,6 +154,54 @@ public final class MonitorStore: Sendable {
                 state: event.kind.state, observedAt: event.observedAt, stopID: nil
             )
             return db.changesCount == 1
+        }
+    }
+
+    @discardableResult
+    public func ingest(_ event: CodexSessionEvent) throws -> Bool {
+        try db.write { db in
+            if let completion = event.completion {
+                try db.execute(sql: """
+                    INSERT OR IGNORE INTO codexCompletions (id, sessionID, cwd, surface, observedAt) VALUES (?, ?, ?, ?, ?)
+                    """, arguments: [
+                        completion.id, completion.sessionID, completion.cwd, completion.surface.rawValue, completion.observedAt,
+                    ])
+                if db.changesCount == 0 {
+                    // ⚠️ A Stop continuation may submit another prompt under the same turn ID.
+                    let resumed = try Bool.fetchOne(db, sql: """
+                        SELECT 1 FROM agentSessions WHERE provider = ? AND nativeID = ? AND state = ? AND turnID = ?
+                        """, arguments: [
+                            event.sessionID.provider.rawValue, event.sessionID.nativeID, AgentSessionState.running.rawValue, event.turnID,
+                        ]) ?? false
+                    guard resumed else { return false }
+                }
+            }
+            try Self.recordSession(
+                in: db, id: event.sessionID, cwd: event.cwd, surface: event.surface,
+                state: event.state, observedAt: event.observedAt, stopID: nil, turnID: event.turnID
+            )
+            return db.changesCount == 1
+        }
+    }
+
+    public func unnotifiedCodex() throws -> [CodexCompletion] {
+        try db.read { db in
+            try Row.fetchAll(db, sql: """
+                SELECT * FROM codexCompletions WHERE notifiedAt IS NULL ORDER BY observedAt LIMIT 20
+                """).map(Self.codexCompletion)
+        }
+    }
+
+    public func codexCompletion(_ id: String) throws -> CodexCompletion? {
+        try db.read { db in
+            try Row.fetchOne(db, sql: "SELECT * FROM codexCompletions WHERE id = ?", arguments: [id])
+                .map(Self.codexCompletion)
+        }
+    }
+
+    public func markCodexNotified(_ id: String) throws {
+        try db.write { db in
+            try db.execute(sql: "UPDATE codexCompletions SET notifiedAt = ? WHERE id = ?", arguments: [Date.now, id])
         }
     }
 
@@ -301,20 +360,27 @@ public final class MonitorStore: Sendable {
 
     private static func recordSession(
         in db: Database, id: AgentSessionID, cwd: String, surface: AgentSurface,
-        state: AgentSessionState, observedAt: Date, stopID: String?
+        state: AgentSessionState, observedAt: Date, stopID: String?, turnID: String? = nil
     ) throws {
         try db.execute(sql: """
-            INSERT INTO agentSessions (provider, nativeID, surface, cwd, state, observedAt, lastStopID)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO agentSessions (provider, nativeID, surface, cwd, state, observedAt, lastStopID, turnID)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT (provider, nativeID) DO UPDATE SET
                 surface = CASE WHEN excluded.surface = 'unknown' THEN agentSessions.surface ELSE excluded.surface END,
                 cwd = excluded.cwd, state = excluded.state, observedAt = excluded.observedAt,
-                lastStopID = COALESCE(excluded.lastStopID, agentSessions.lastStopID)
+                lastStopID = COALESCE(excluded.lastStopID, agentSessions.lastStopID), turnID = excluded.turnID
             WHERE excluded.observedAt >= agentSessions.observedAt
             """, arguments: [
                 id.provider.rawValue, id.nativeID, surface.rawValue,
-                cwd, state.rawValue, observedAt, stopID,
+                cwd, state.rawValue, observedAt, stopID, turnID,
             ])
+    }
+
+    private static func codexCompletion(from row: Row) -> CodexCompletion {
+        CodexCompletion(
+            id: row["id"], sessionID: row["sessionID"], cwd: row["cwd"],
+            surface: AgentSurface(rawValue: row["surface"]) ?? .unknown, observedAt: row["observedAt"]
+        )
     }
 
     private static func stop(from row: Row) throws -> ClaudeStop {

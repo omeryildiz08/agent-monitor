@@ -44,7 +44,10 @@ struct MonitorMenu: View {
             }
         }
         .padding(16)
-        .task { model.refreshClaudeConnection() }
+        .task {
+            model.refreshClaudeConnection()
+            model.refreshCodexConnection()
+        }
     }
 
     private var sessionsTab: some View {
@@ -64,17 +67,16 @@ struct MonitorMenu: View {
                     .foregroundStyle(.orange)
             }
 
-            if model.canConfigureClaude {
+            if model.canConfigureProviders {
                 claudeConnection
+                codexConnection
             }
 
             if model.sessions.isEmpty {
                 VStack(spacing: 8) {
                     Image(systemName: "bubble.left").font(.title2).foregroundStyle(.secondary)
                     Text("Henüz oturum görünmüyor").fontWeight(.medium)
-                    Text(model.claudeConnection == .connected
-                         ? "Claude Code’da yeni bir oturum aç veya mevcut bir oturuma mesaj gönder."
-                         : "Claude Code’u bu Mac için bir kez bağla.")
+                    Text("Bağlı bir agent’ta yeni bir oturum aç veya mevcut bir sohbete mesaj gönder.")
                         .font(.callout)
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
@@ -98,6 +100,38 @@ struct MonitorMenu: View {
         VStack(spacing: 8) {
             ForEach(model.sessions) { session in
                 SessionRow(session: session, model: model)
+            }
+        }
+    }
+
+    private var codexConnection: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 8) {
+                Label("Codex", systemImage: "link")
+                    .font(.callout.weight(.medium))
+                Spacer()
+                if model.changingCodexConnection {
+                    ProgressView().controlSize(.small)
+                } else {
+                    switch model.codexConnection {
+                    case .installed:
+                        Menu("Hook kurulu") {
+                            Button("Bağlantıyı kaldır") { model.setCodexConnected(false) }
+                        }
+                        .fixedSize()
+                    case .needsUpdate:
+                        Button("Bağlantıyı güncelle") { model.setCodexConnected(true) }
+                    case .disconnected:
+                        Button("Bu Mac’e bağla") { model.setCodexConnected(true) }
+                            .help("Codex kullanıcı ayarına yerel izleme hook’larını ekler.")
+                    case nil:
+                        Button("Ayarı denetle", action: model.refreshCodexConnection)
+                    }
+                }
+            }
+            if model.codexConnection == .installed && !model.sessions.contains(where: { $0.id.provider == .codex }) {
+                Text("Codex’te /hooks ile Agent Monitor komutlarını onayla.")
+                    .font(.caption).foregroundStyle(.secondary)
             }
         }
     }
@@ -149,7 +183,7 @@ private struct SessionRow: View {
                     .help("Son gözlenen oturum durumu")
             }
             HStack {
-                Text("\(session.id.provider.title) · \(session.surface.title)")
+                Text(session.surface == .unknown ? session.id.provider.title : "\(session.id.provider.title) · \(session.surface.title)")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 Spacer(minLength: 6)
@@ -173,7 +207,14 @@ private struct SessionRow: View {
                     }
                 }
                 Spacer()
-                if session.surface == .vscode {
+                if session.id.provider == .codex, let thread = UUID(uuidString: session.id.nativeID) {
+                    Button("Codex sohbetini aç", systemImage: "arrow.up.right") {
+                        model.openCodex(threadID: thread)
+                    }
+                    .buttonStyle(.borderless)
+                    .labelStyle(.iconOnly)
+                    .help("Codex sohbetini VS Code’da aç")
+                } else if session.surface == .vscode {
                     Button("Oturumu aç", systemImage: "arrow.up.right") {
                         model.openClaude(sessionID: session.id.nativeID)
                     }

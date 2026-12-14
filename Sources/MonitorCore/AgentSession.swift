@@ -1,9 +1,14 @@
 import Foundation
 
 public enum AgentProvider: String, Codable, Sendable {
-    case claude
+    case claude, codex
 
-    public var title: String { "Claude Code" }
+    public var title: String {
+        switch self {
+        case .claude: "Claude Code"
+        case .codex: "Codex"
+        }
+    }
 }
 
 public struct AgentSessionID: Hashable, Sendable {
@@ -56,8 +61,12 @@ public struct AgentSession: Identifiable, Sendable {
 
     public var projectName: String { ProjectContext.label(for: cwd) }
     public var canPrepareReview: Bool {
-        (state == .responseReady || state == .ended) &&
+        id.provider == .claude && (state == .responseReady || state == .ended) &&
             latestResponse.map { $0.review == nil } == true
+    }
+
+    public var hasReadyResponse: Bool {
+        id.provider == .codex ? state == .responseReady : canPrepareReview
     }
 }
 
