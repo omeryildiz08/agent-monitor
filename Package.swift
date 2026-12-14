@@ -15,6 +15,6 @@ let package = Package(
         .target(name: "MonitorCore", dependencies: [.product(name: "GRDB", package: "GRDB.swift")]),
         .executableTarget(name: "AgentMonitor", dependencies: ["MonitorCore"]),
         .executableTarget(name: "AgentMonitorHook", dependencies: ["MonitorCore"]),
-        .testTarget(name: "MonitorCoreTests", dependencies: ["MonitorCore"]),
+        .testTarget(name: "MonitorCoreTests", dependencies: ["MonitorCore", "AgentMonitorHook"]),
     ]
 )

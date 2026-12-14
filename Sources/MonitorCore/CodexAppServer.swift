@@ -1,4 +1,3 @@
-import Darwin
 import Foundation
 
 public struct CodexThread: Decodable, Equatable, Identifiable, Sendable {
@@ -109,43 +108,29 @@ struct CodexRequestError: LocalizedError {
 }
 
 private final class CodexAppServer {
-    private let process = Process()
-    private let input = Pipe()
-    private let output = Pipe()
-    private var buffer = Data()
+    private let connection: JSONLineProcess
     private var requestID = 0
     private var completed: [String: CodexTurnResult] = [:]
-    private var closed = false
 
     init(client: CodexClient, repository: String) throws {
-        process.executableURL = client.executable
-        process.arguments = client.socket.map { ["app-server", "proxy", "--sock", $0] } ?? ["app-server", "--stdio"]
-        process.currentDirectoryURL = URL(fileURLWithPath: repository, isDirectory: true)
-        process.standardInput = input
-        process.standardOutput = output
-        process.standardError = FileHandle.nullDevice
-        _ = fcntl(input.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
-        try process.run()
-        do {
-            try request("initialize", ["clientInfo": ["name": "agent_monitor", "title": "Agent Monitor", "version": "0.1.0"]])
-            try write(["method": "initialized"])
-        } catch {
-            close()
-            throw error
-        }
+        connection = try JSONLineProcess(
+            name: "Codex App Server", executable: client.executable,
+            arguments: client.socket.map { ["app-server", "proxy", "--sock", $0] } ?? ["app-server", "--stdio"],
+            directory: repository
+        )
+        try request("initialize", ["clientInfo": ["name": "agent_monitor", "title": "Agent Monitor", "version": "0.1.0"]])
+        try connection.write(["method": "initialized"])
     }
-
-    deinit { close() }
 
     @discardableResult
     func request(_ method: String, _ params: [String: Any]? = nil) throws -> [String: Any] {
         requestID += 1
         var message: [String: Any] = ["method": method, "id": requestID]
         if let params { message["params"] = params }
-        try write(message)
+        try connection.write(message)
         let deadline = DispatchTime.now() + .seconds(15)
         while true {
-            let message = try nextMessage(before: deadline)
+            let message = try connection.next(before: deadline)
             if receiveCompletion(message) { continue }
             guard message["id"] as? Int == requestID, message["method"] == nil else { continue }
             if let error = message["error"] as? [String: Any],
@@ -164,14 +149,8 @@ private final class CodexAppServer {
         let deadline = DispatchTime.now() + .seconds(1_200)
         while true {
             if let result = completed.removeValue(forKey: key) { return result }
-            _ = receiveCompletion(try nextMessage(before: deadline))
+            _ = receiveCompletion(try connection.next(before: deadline))
         }
-    }
-
-    private func write(_ value: [String: Any]) throws {
-        var data = try JSONSerialization.data(withJSONObject: value)
-        data.append(10)
-        try input.fileHandleForWriting.write(contentsOf: data)
     }
 
     private func receiveCompletion(_ message: [String: Any]) -> Bool {
@@ -182,45 +161,5 @@ private final class CodexAppServer {
               let result = CodexTurnResult(rawTurn) else { return false }
         completed[thread.lowercased() + ":" + result.id] = result
         return true
-    }
-
-    private func nextMessage(before deadline: DispatchTime) throws -> [String: Any] {
-        let fd = output.fileHandleForReading.fileDescriptor
-        var chunk = [UInt8](repeating: 0, count: 8192)
-        while DispatchTime.now() < deadline {
-            if let newline = buffer.firstIndex(of: 10) {
-                let row = buffer.prefix(upTo: newline)
-                buffer.removeSubrange(...newline)
-                if let message = (try? JSONSerialization.jsonObject(with: Data(row))) as? [String: Any] {
-                    return message
-                }
-                continue
-            }
-
-            let now = DispatchTime.now().uptimeNanoseconds
-            guard deadline.uptimeNanoseconds > now else { break }
-            let milliseconds = (deadline.uptimeNanoseconds - now + 999_999) / 1_000_000
-            var descriptor = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
-            let ready = poll(&descriptor, 1, Int32(clamping: milliseconds))
-            if ready < 0 && errno == EINTR { continue }
-            if ready == 0 { break }
-            guard ready > 0 else { throw MonitorError("Codex App Server bağlantısı okunamadı.") }
-            let count = Darwin.read(fd, &chunk, chunk.count)
-            if count < 0 && errno == EINTR { continue }
-            guard count > 0 else { throw MonitorError("Codex App Server yanıt vermeden kapandı.") }
-            buffer.append(contentsOf: chunk.prefix(count))
-            guard buffer.count < 8_388_608 else { throw MonitorError("Codex App Server yanıtı çok büyük.") }
-        }
-        throw MonitorError("Codex App Server yanıtı zaman aşımına uğradı.")
-    }
-
-    private func close() {
-        guard !closed else { return }
-        closed = true
-        try? input.fileHandleForWriting.close()
-        let child = process
-        DispatchQueue.global().asyncAfter(deadline: .now() + .seconds(2)) {
-            if child.isRunning { child.terminate() }
-        }
     }
 }

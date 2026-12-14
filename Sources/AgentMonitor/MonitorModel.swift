@@ -6,33 +6,47 @@ import UserNotifications
 enum ReviewDestination {
     case existing(UUID)
     case new
+    case claude
 }
 
 @MainActor
 @Observable
 final class MonitorModel {
+    static let reviewNoticePrefix = "review:"
+    private static let waitingNoticePrefix = "waiting:"
+    private static let stalledNoticePrefix = "stalled:"
+
     private let options = MonitorOptions()
     private var store: MonitorStore?
     private var reviewWindow: NSWindow?
     private var loop: Task<Void, Never>?
     private var sending: Set<String> = []
+    private var sessionNotices: Set<String> = []
+    private var quotaLoop: Task<Void, Never>?
+    private let titles = SessionTitles()
+    private var labelsReadAt = Date.distantPast
+    private var codexConnectedAt: Date?
+    private var codexLastEvent: Date?
 
     private(set) var sessions: [AgentSession] = []
+    private(set) var labels: [AgentSessionID: SessionLabel] = [:]
     private(set) var claudeConnection: ClaudeHookConfiguration.Status?
     private(set) var codexConnection: CodexHookConfiguration.Status?
     private(set) var changingConnection = false
     private(set) var changingCodexConnection = false
     private(set) var authorization: UNAuthorizationStatus = .notDetermined
     var feedback: String?
+    /// Codex, kullanıcı onaylayana kadar yeni hook’ları çalıştırmaz.
+    var codexAwaitsApproval: Bool {
+        guard codexConnection == .installed else { return false }
+        guard let codexLastEvent else { return true }
+        return codexConnectedAt.map { codexLastEvent < $0 } ?? false
+    }
     var canConfigureProviders: Bool { !options.usesCustomDataDirectory }
 
     private var claudeConfiguration: ClaudeHookConfiguration {
-        let fm = FileManager.default
-        let directory = ProcessInfo.processInfo.environment["CLAUDE_CONFIG_DIR"].flatMap { path in
-            path.hasPrefix("/") ? URL(fileURLWithPath: path, isDirectory: true) : nil
-        } ?? fm.homeDirectoryForCurrentUser.appending(path: ".claude", directoryHint: .isDirectory)
-        return ClaudeHookConfiguration(
-            file: directory.appending(path: "settings.json"),
+        ClaudeHookConfiguration(
+            file: ClaudeTranscript.home.appending(path: "settings.json"),
             helper: Bundle.main.bundleURL.appending(path: "Contents/Helpers/agent-monitor-hook")
         )
     }
@@ -51,6 +65,7 @@ final class MonitorModel {
                     if store == nil { store = try MonitorStore(directory: options.dataDirectory) }
                     try store?.resolveInterruptedSends()
                     try refresh()
+                    await refreshLabels()
                     await deliverNotifications()
                 } catch {
                     feedback = error.localizedDescription
@@ -58,6 +73,22 @@ final class MonitorModel {
                 try? await Task.sleep(for: .seconds(2))
             }
         }
+        // Kota ekranı kapalıyken de eşikleri izler. Kurulu olmayan veya yanıt vermeyen sağlayıcı sessizce atlanır.
+        quotaLoop = Task {
+            while !Task.isCancelled {
+                _ = try? await liveClaudeQuota()
+                _ = try? await codexAccountQuota()
+                try? await Task.sleep(for: .seconds(300))
+            }
+        }
+    }
+
+    private func refreshLabels() async {
+        let missing = sessions.contains { labels[$0.id] == nil }
+        guard missing || Date.now.timeIntervalSince(labelsReadAt) >= 10 else { return }
+        labelsReadAt = .now
+        let updated = await titles.labels(for: sessions)
+        if updated != labels { labels = updated }
     }
 
     func requestNotifications() {
@@ -119,6 +150,7 @@ final class MonitorModel {
                     try configuration.setConnected(connect)
                 }.value
                 feedback = nil
+                codexConnectedAt = connect ? .now : nil
                 refreshCodexConnection()
             } catch {
                 feedback = error.localizedDescription
@@ -160,9 +192,71 @@ final class MonitorModel {
         }
     }
 
+    func open(_ session: AgentSession) {
+        if session.id.provider == .codex, let thread = UUID(uuidString: session.id.nativeID) {
+            openCodex(threadID: thread)
+        } else if session.id.provider == .claude && session.surface == .vscode {
+            openClaude(sessionID: session.id.nativeID)
+        } else {
+            copySessionID(session.id.nativeID)
+        }
+    }
+
+    func openSession(notice: String) {
+        let matches = sessions.first {
+            notice == Self.notice(Self.waitingNoticePrefix, $0) || notice == Self.notice(Self.stalledNoticePrefix, $0)
+        }
+        if let matches { open(matches) }
+    }
+
+    func dismiss(_ session: AgentSession) {
+        do {
+            try store?.dismiss(session.id)
+            try refresh()
+        } catch { feedback = error.localizedDescription }
+    }
+
+    func dismissEnded() {
+        do {
+            try store?.dismissEnded()
+            try refresh()
+        } catch { feedback = error.localizedDescription }
+    }
+
+    /// Tek tıkla, uygun kapsamı seçerek Claude subagent incelemesi başlatır.
+    func reviewWithClaude(_ id: String) {
+        guard let stop = activity(id)?.stop else { return }
+        feedback = nil
+        Task {
+            do {
+                let (git, scope) = try await Task.detached(priority: .userInitiated) {
+                    let git = try GitContext.read(in: stop.cwd)
+                    return (git, try git.suggestedScope())
+                }.value
+                try await send(stop: stop, target: .claude, preview: git, scope: scope)
+            } catch { feedback = error.localizedDescription }
+        }
+    }
+
+    func discardFailedReview(_ id: String) throws {
+        try store?.discardFailedReview(id)
+        try refresh()
+    }
+
+    func reviewResult(_ review: StoredReview) async -> String? {
+        guard review.reviewer == .claude, let session = review.targetThreadID else { return nil }
+        return await Task.detached(priority: .userInitiated) {
+            ClaudeTranscript.lastResponse(session: session)
+        }.value
+    }
+
     func copySessionID(_ id: String) {
+        copy(id.lowercased())
+    }
+
+    func copy(_ text: String) {
         NSPasteboard.general.clearContents()
-        _ = NSPasteboard.general.setString(id.lowercased(), forType: .string)
+        _ = NSPasteboard.general.setString(text, forType: .string)
     }
 
     func activity(_ id: String) -> Activity? {
@@ -174,9 +268,21 @@ final class MonitorModel {
 
     func codexAccountQuota() async throws -> AccountQuota {
         let options = options
-        return try await Task.detached(priority: .utility) {
+        let quota = try await Task.detached(priority: .utility) {
             try CodexClient(options: options).accountQuota()
         }.value
+        try store?.recordQuotaAlerts(quota, provider: .codex)
+        return quota
+    }
+
+    func liveClaudeQuota() async throws -> AccountQuota {
+        let options = options
+        let quota = try await Task.detached(priority: .utility) {
+            try ClaudeClient(options: options).accountQuota()
+        }.value
+        try store?.recordClaudeQuota(quota)
+        try store?.recordQuotaAlerts(quota, provider: .claude)
+        return quota
     }
 
     func claudeAccountQuota() throws -> AccountQuota? {
@@ -227,6 +333,7 @@ final class MonitorModel {
             switch target {
             case .existing(let id): try dispatch.send(stop: stop, target: id, preview: preview, scope: scope)
             case .new: try dispatch.sendNew(stop: stop, preview: preview, scope: scope)
+            case .claude: try dispatch.sendClaude(stop: stop, preview: preview, scope: scope)
             }
         }.value
         try refresh()
@@ -242,6 +349,15 @@ final class MonitorModel {
 
     private func refresh() throws {
         sessions = try store?.sessions() ?? []
+        codexLastEvent = try store?.lastEvent(from: .codex)
+    }
+
+    private static func notice(_ prefix: String, _ session: AgentSession) -> String {
+        "\(prefix)\(session.id.provider.rawValue):\(session.id.nativeID)"
+    }
+
+    private func name(of session: AgentSession) -> String {
+        labels[session.id]?.title.map { "\(session.projectName) · \($0)" } ?? session.projectName
     }
 
     private func deliverNotifications() async {
@@ -249,11 +365,68 @@ final class MonitorModel {
         let center = UNUserNotificationCenter.current()
         authorization = await center.notificationSettings().authorizationStatus
         guard authorization == .authorized || authorization == .provisional else { return }
+
+        let current = Set(sessions.compactMap { session -> String? in
+            if session.state == .waiting { return Self.notice(Self.waitingNoticePrefix, session) }
+            return session.isStalled() ? Self.notice(Self.stalledNoticePrefix, session) : nil
+        })
+        let resolved = sessionNotices.subtracting(current)
+        if !resolved.isEmpty {
+            center.removeDeliveredNotifications(withIdentifiers: Array(resolved))
+            sessionNotices.subtract(resolved)
+        }
         do {
+            for session in try store.unnotifiedWaiting() {
+                let content = UNMutableNotificationContent()
+                content.title = "\(session.id.provider.title) seni bekliyor"
+                content.body = "\(name(of: session)) · \(session.waitingMessage ?? session.state.title)"
+                content.categoryIdentifier = "agent-waiting"
+                content.sound = .default
+                let notice = Self.notice(Self.waitingNoticePrefix, session)
+                try await center.add(UNNotificationRequest(identifier: notice, content: content, trigger: nil))
+                sessionNotices.insert(notice)
+                try store.markWaitingNotified(session)
+            }
+            for session in try store.unnotifiedStalled() {
+                let content = UNMutableNotificationContent()
+                content.title = "\(session.id.provider.title) takılmış olabilir"
+                content.body = "\(name(of: session)) · \(session.minutesIdle()) dakikadır hareket yok"
+                content.categoryIdentifier = "agent-waiting"
+                content.sound = .default
+                let notice = Self.notice(Self.stalledNoticePrefix, session)
+                try await center.add(UNNotificationRequest(identifier: notice, content: content, trigger: nil))
+                sessionNotices.insert(notice)
+                try store.markStalledNotified(session)
+            }
+            for alert in try store.unnotifiedQuotaAlerts() {
+                let content = UNMutableNotificationContent()
+                content.title = "\(alert.provider.title) kotası azaldı"
+                let reset = alert.window.resetsAt.map {
+                    " · Sıfırlanma \($0.formatted(.dateTime.day().month().hour().minute()))"
+                } ?? ""
+                content.body = "\(alert.window.title) pencerede %\(Int(alert.window.remainingPercent.rounded())) kaldı\(reset)"
+                content.sound = .default
+                try await center.add(UNNotificationRequest(
+                    identifier: "quota:\(alert.provider.rawValue):\(alert.window.id)", content: content, trigger: nil
+                ))
+                try store.markQuotaNotified(alert)
+            }
+            for activity in try store.unnotifiedClaudeReviews() {
+                let content = UNMutableNotificationContent()
+                content.title = activity.review?.state == .completed ? "Claude incelemesi hazır" : "Claude incelemesi tamamlanamadı"
+                content.body = "\(activity.stop.projectName) · Review \(activity.id.prefix(12))"
+                content.categoryIdentifier = "claude-review-done"
+                content.sound = .default
+                try await center.add(UNNotificationRequest(
+                    identifier: Self.reviewNoticePrefix + activity.id, content: content, trigger: nil
+                ))
+                try store.markReviewNotified(activity.id)
+            }
             for event in try store.unnotified() {
                 let content = UNMutableNotificationContent()
                 content.title = "Claude yanıtı hazır"
-                content.body = "\(event.projectName) · Oturum \(event.sessionID.uuidString.prefix(8).lowercased())"
+                content.body = sessions.first { $0.latestResponse?.id == event.id }.map(name(of:))
+                    ?? "\(event.projectName) · Oturum \(event.sessionID.uuidString.prefix(8).lowercased())"
                 content.categoryIdentifier = event.surface == .vscode ? "claude-stop" : "claude-stop-id"
                 content.sound = .default
                 try await center.add(UNNotificationRequest(identifier: event.id, content: content, trigger: nil))
@@ -262,7 +435,8 @@ final class MonitorModel {
             for event in try store.unnotifiedCodex() {
                 let content = UNMutableNotificationContent()
                 content.title = "Codex yanıtı hazır"
-                content.body = "\(event.projectName) · Oturum \(event.sessionID.prefix(8))"
+                content.body = sessions.first { $0.id.provider == .codex && $0.id.nativeID == event.sessionID }.map(name(of:))
+                    ?? "\(event.projectName) · Oturum \(event.sessionID.prefix(8))"
                 content.categoryIdentifier = "codex-stop"
                 content.sound = .default
                 try await center.add(UNNotificationRequest(identifier: event.id, content: content, trigger: nil))

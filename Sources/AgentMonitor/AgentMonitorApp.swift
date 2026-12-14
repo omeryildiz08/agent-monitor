@@ -12,9 +12,9 @@ struct AgentMonitorApp: App {
             MonitorMenu(model: delegate.model)
                 .frame(width: 354)
         } label: {
-            let attention = delegate.model.sessions.contains(where: \.hasReadyResponse)
+            let attention = delegate.model.sessions.contains(where: \.needsAttention)
             Image(nsImage: attention ? RobotMark.attentive : RobotMark.idle)
-                .accessibilityLabel(attention ? "Agent Monitor, yanıt hazır" : "Agent Monitor")
+                .accessibilityLabel(attention ? "Agent Monitor, ilgini bekleyen oturum var" : "Agent Monitor")
         }
         .menuBarExtraStyle(.window)
     }
@@ -31,6 +31,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             UNNotificationCategory(
                 identifier: "claude-stop",
                 actions: [
+                    UNNotificationAction(identifier: "claude-review", title: "Claude’a incelet"),
                     UNNotificationAction(identifier: "prepare-review", title: "Codex’e gönder", options: .foreground),
                     UNNotificationAction(identifier: "open-claude", title: "Oturumu aç", options: .foreground),
                 ],
@@ -39,6 +40,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             UNNotificationCategory(
                 identifier: "claude-stop-id",
                 actions: [
+                    UNNotificationAction(identifier: "claude-review", title: "Claude’a incelet"),
                     UNNotificationAction(identifier: "prepare-review", title: "Codex’e gönder", options: .foreground),
                     UNNotificationAction(identifier: "copy-claude", title: "Oturum kimliğini kopyala", options: .foreground),
                 ],
@@ -48,6 +50,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
                 identifier: "codex-stop",
                 actions: [
                     UNNotificationAction(identifier: "open-codex", title: "Codex sohbetini aç", options: .foreground),
+                ],
+                intentIdentifiers: []
+            ),
+            UNNotificationCategory(
+                identifier: "agent-waiting",
+                actions: [
+                    UNNotificationAction(identifier: "open-waiting", title: "Oturumu aç", options: .foreground),
+                ],
+                intentIdentifiers: []
+            ),
+            UNNotificationCategory(
+                identifier: "claude-review-done",
+                actions: [
+                    UNNotificationAction(identifier: "show-review", title: "Sonucu göster", options: .foreground),
                 ],
                 intentIdentifiers: []
             ),
@@ -65,13 +81,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         _ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse
     ) async {
         let stopID = response.notification.request.identifier
-        if response.notification.request.content.categoryIdentifier == "codex-stop" {
+        let category = response.notification.request.content.categoryIdentifier
+        if category == "agent-waiting" || category == "claude-review-done" {
+            guard response.actionIdentifier != UNNotificationDismissActionIdentifier else { return }
+            if category == "agent-waiting" { await model.openSession(notice: stopID) }
+            else { await model.openReview(String(stopID.dropFirst(MonitorModel.reviewNoticePrefix.count))) }
+            return
+        }
+        if category == "codex-stop" {
             if response.actionIdentifier == "open-codex" || response.actionIdentifier == UNNotificationDefaultActionIdentifier {
                 await model.openCodexCompletion(stopID)
             }
             return
         }
         switch response.actionIdentifier {
+        case "claude-review": await model.reviewWithClaude(stopID)
         case "prepare-review": await model.openReview(stopID)
         case "open-claude", "copy-claude", UNNotificationDefaultActionIdentifier:
             await model.openOrCopyClaude(fromStop: stopID)

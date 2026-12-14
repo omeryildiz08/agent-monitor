@@ -7,11 +7,14 @@ public struct CodexSessionEvent: Sendable {
         case stop = "Stop"
         case interrupt = "Interrupt"
         case end = "SessionEnd"
+        case permission = "PermissionRequest"
+        case tool = "PostToolUse"
 
         var state: AgentSessionState {
             switch self {
             case .start: .opened
-            case .prompt: .running
+            case .prompt, .tool: .running
+            case .permission: .waiting
             case .stop: .responseReady
             case .interrupt: .interrupted
             case .end: .ended
@@ -26,6 +29,8 @@ public struct CodexSessionEvent: Sendable {
     public let observedAt: Date
     public let completion: CodexCompletion?
     let turnID: String?
+    let tool: String?
+    let resolvesWaiting: Bool
 
     public static func decode(_ bytes: Data, originator: String? = nil, now: Date = .now) throws -> Self? {
         let payload = try JSONDecoder().decode(Payload.self, from: bytes)
@@ -52,7 +57,8 @@ public struct CodexSessionEvent: Sendable {
         }
         return Self(
             sessionID: AgentSessionID(provider: .codex, nativeID: identity), cwd: cwd,
-            surface: surface, state: kind.state, observedAt: now, completion: completion, turnID: payload.turnID
+            surface: surface, state: kind.state, observedAt: now, completion: completion, turnID: payload.turnID,
+            tool: payload.toolName, resolvesWaiting: kind == .tool
         )
     }
 
@@ -62,11 +68,13 @@ public struct CodexSessionEvent: Sendable {
         let turnID: String?
         let cwd: String?
         let source: String?
+        let toolName: String?
 
         enum CodingKeys: String, CodingKey {
             case hookEventName = "hook_event_name"
             case sessionID = "session_id"
             case turnID = "turn_id"
+            case toolName = "tool_name"
             case cwd, source
         }
     }

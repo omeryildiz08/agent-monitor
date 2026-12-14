@@ -8,6 +8,11 @@ public enum ClaudeLifecycleEvent: String, CaseIterable, Sendable {
     case interrupt = "Interrupt"
     case stopFailure = "StopFailure"
     case sessionEnd = "SessionEnd"
+    case permissionRequest = "PermissionRequest"
+    case elicitation = "Elicitation"
+    case elicitationResult = "ElicitationResult"
+    case toolSucceeded = "PostToolUse"
+    case toolFailed = "PostToolUseFailure"
 
     var state: AgentSessionState {
         switch self {
@@ -17,6 +22,16 @@ public enum ClaudeLifecycleEvent: String, CaseIterable, Sendable {
         case .interrupt: .interrupted
         case .stopFailure: .failed
         case .sessionEnd: .ended
+        case .permissionRequest, .elicitation: .waiting
+        case .elicitationResult, .toolSucceeded, .toolFailed: .running
+        }
+    }
+
+    /// Yalnızca bekleyen bir kararı kapatan olaylar.
+    var resolvesWaiting: Bool {
+        switch self {
+        case .elicitationResult, .toolSucceeded, .toolFailed: true
+        default: false
         }
     }
 }
@@ -28,6 +43,7 @@ public struct ClaudeSessionEvent: Sendable {
     public let surface: AgentSurface
     public let observedAt: Date
     public let stop: ClaudeStop?
+    let tool: String?
 
     public static func decode(_ data: Data, entrypoint: String? = nil, now: Date = .now) throws -> Self? {
         let payload = try JSONDecoder().decode(ClaudeHookPayload.self, from: data)
@@ -44,7 +60,8 @@ public struct ClaudeSessionEvent: Sendable {
             : nil
         return Self(
             kind: kind, sessionID: sessionID, cwd: canonicalCWD,
-            surface: surface, observedAt: now, stop: stop
+            surface: surface, observedAt: now, stop: stop,
+            tool: kind == .elicitation || kind == .elicitationResult ? "Elicitation" : payload.toolName
         )
     }
 }
@@ -56,6 +73,7 @@ private struct ClaudeHookPayload: Decodable {
     let transcriptPath: String?
     let lastAssistantMessage: String?
     let source: String?
+    let toolName: String?
 
     enum CodingKeys: String, CodingKey {
         case cwd, source
@@ -63,6 +81,7 @@ private struct ClaudeHookPayload: Decodable {
         case sessionID = "session_id"
         case transcriptPath = "transcript_path"
         case lastAssistantMessage = "last_assistant_message"
+        case toolName = "tool_name"
     }
 }
 
@@ -145,6 +164,7 @@ public struct MonitorError: LocalizedError, Sendable {
 public struct MonitorOptions: Sendable {
     public let dataDirectory: URL
     public let usesCustomDataDirectory: Bool
+    public let claudeExecutable: String?
     public let codexExecutable: String?
     public let codexSocket: String?
 
@@ -159,6 +179,7 @@ public struct MonitorOptions: Sendable {
         usesCustomDataDirectory = customDirectory != nil
         dataDirectory = customDirectory.map { URL(fileURLWithPath: $0, isDirectory: true) }
             ?? home.appending(path: "Library/Application Support/Agent Monitor", directoryHint: .isDirectory)
+        claudeExecutable = value("--claude-cli")
         codexExecutable = value("--codex-cli")
         codexSocket = value("--codex-socket")
     }

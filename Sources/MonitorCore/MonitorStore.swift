@@ -1,6 +1,12 @@
 import Foundation
 import GRDB
 
+public enum Reviewer: String, Codable, Sendable {
+    case codex, claude
+
+    public var title: String { self == .claude ? "Claude" : "Codex" }
+}
+
 public enum ReviewState: String, Codable, Sendable {
     case sending, queued, visible, started, completed, failed, unknown
 }
@@ -16,6 +22,7 @@ public struct StoredReview: Codable, FetchableRecord, PersistableRecord, Sendabl
     public let stopID: String
     public let targetID: String
     public let newThread: Bool
+    public let reviewer: Reviewer
     public let repository: String
     public let branch: String
     public let scope: ReviewScope
@@ -26,6 +33,7 @@ public struct StoredReview: Codable, FetchableRecord, PersistableRecord, Sendabl
     public var issue: String?
     public var reference: String { String(stopID.prefix(12)) }
     public var targetThreadID: UUID? { UUID(uuidString: targetID) }
+    public var canRetry: Bool { reviewer == .claude && (state == .failed || state == .unknown) }
 }
 
 public final class MonitorStore: Sendable {
@@ -109,6 +117,33 @@ public final class MonitorStore: Sendable {
                 table.column("notifiedAt", .datetime)
             }
         }
+        migrator.registerMigration("session-attention") { db in
+            try db.alter(table: "agentSessions") { table in
+                table.add(column: "dismissedAt", .datetime)
+                table.add(column: "waitingTool", .text)
+                table.add(column: "waitingNotifiedAt", .datetime)
+            }
+            try db.alter(table: "reviews") { table in
+                table.add(column: "reviewer", .text).notNull().defaults(to: Reviewer.codex.rawValue)
+                // Ayrı ad, stops.notifiedAt kullanan açık eski sürümün birleşik sorgusunu bozmaz.
+                table.add(column: "resultNotifiedAt", .datetime)
+            }
+        }
+        migrator.registerMigration("stall-and-quota-alerts") { db in
+            try db.alter(table: "agentSessions") { table in
+                table.add(column: "activityAt", .datetime)
+                table.add(column: "stalledNotifiedAt", .datetime)
+            }
+            try db.create(table: "quotaAlerts") { table in
+                table.column("provider", .text).notNull()
+                table.column("windowID", .text).notNull()
+                table.column("resetsAt", .datetime)
+                table.column("threshold", .integer).notNull()
+                table.column("snapshot", .blob).notNull()
+                table.column("notifiedAt", .datetime)
+                table.primaryKey(["provider", "windowID"])
+            }
+        }
         try migrator.migrate(db)
     }
 
@@ -121,6 +156,58 @@ public final class MonitorStore: Sendable {
                 ON CONFLICT (id) DO UPDATE SET observedAt = excluded.observedAt, snapshot = excluded.snapshot
                 WHERE excluded.observedAt >= claudeQuota.observedAt
                 """, arguments: [quota.observedAt, bytes])
+        }
+    }
+
+    /// Her kota penceresinde %20 ve %5 eşikleri için birer uyarı hazırlar.
+    public func recordQuotaAlerts(_ quota: AccountQuota, provider: AgentProvider) throws {
+        try db.write { db in
+            for window in quota.windows where window.hasCurrentValue(at: quota.observedAt) {
+                let key: StatementArguments = [provider.rawValue, window.id]
+                let previous = try Row.fetchOne(
+                    db, sql: "SELECT resetsAt, threshold FROM quotaAlerts WHERE provider = ? AND windowID = ?", arguments: key
+                )
+                let previousReset: Date? = previous?["resetsAt"]
+                // Sağlayıcılar aynı pencerenin sıfırlanma anını küçük farklarla döndürebilir.
+                let samePeriod = switch (previousReset, window.resetsAt) {
+                case let (old?, new?): abs(old.timeIntervalSince(new)) < 600
+                case (nil, nil): previous != nil
+                default: false
+                }
+                guard let threshold = window.alertThreshold else {
+                    if previous != nil && (!samePeriod || window.resetsAt == nil) {
+                        try db.execute(sql: "DELETE FROM quotaAlerts WHERE provider = ? AND windowID = ?", arguments: key)
+                    }
+                    continue
+                }
+                if samePeriod, let old: Int = previous?["threshold"], old <= threshold { continue }
+                try db.execute(sql: """
+                    INSERT OR REPLACE INTO quotaAlerts (provider, windowID, resetsAt, threshold, snapshot) VALUES (?, ?, ?, ?, ?)
+                    """, arguments: [
+                        provider.rawValue, window.id, window.resetsAt, threshold, try JSONEncoder().encode(window),
+                    ])
+            }
+        }
+    }
+
+    public func unnotifiedQuotaAlerts(at date: Date = .now) throws -> [AccountQuota.Alert] {
+        try db.read { db in
+            try Row.fetchAll(db, sql: """
+                SELECT * FROM quotaAlerts WHERE notifiedAt IS NULL AND (resetsAt IS NULL OR resetsAt > ?)
+                """, arguments: [date]).compactMap { row in
+                    guard let provider = AgentProvider(rawValue: row["provider"]) else { return nil }
+                    let window = try JSONDecoder().decode(AccountQuota.Window.self, from: row["snapshot"])
+                    return AccountQuota.Alert(provider: provider, window: window, threshold: row["threshold"])
+                }
+        }
+    }
+
+    public func markQuotaNotified(_ alert: AccountQuota.Alert) throws {
+        try db.write { db in
+            try db.execute(
+                sql: "UPDATE quotaAlerts SET notifiedAt = ? WHERE provider = ? AND windowID = ? AND threshold = ?",
+                arguments: [Date.now, alert.provider.rawValue, alert.window.id, alert.threshold]
+            )
         }
     }
 
@@ -147,11 +234,12 @@ public final class MonitorStore: Sendable {
     @discardableResult
     public func ingest(_ event: ClaudeSessionEvent) throws -> Bool {
         if let stop = event.stop { return try ingest(stop) }
+        let id = AgentSessionID(provider: .claude, nativeID: event.sessionID.uuidString.lowercased())
+        if event.kind.resolvesWaiting { return try recordTool(id, tool: event.tool, at: event.observedAt) }
         return try db.write { db in
             try Self.recordSession(
-                in: db, id: AgentSessionID(provider: .claude, nativeID: event.sessionID.uuidString.lowercased()),
-                cwd: event.cwd, surface: event.surface,
-                state: event.kind.state, observedAt: event.observedAt, stopID: nil
+                in: db, id: id, cwd: event.cwd, surface: event.surface,
+                state: event.kind.state, observedAt: event.observedAt, stopID: nil, waitingTool: event.tool
             )
             return db.changesCount == 1
         }
@@ -159,7 +247,8 @@ public final class MonitorStore: Sendable {
 
     @discardableResult
     public func ingest(_ event: CodexSessionEvent) throws -> Bool {
-        try db.write { db in
+        if event.resolvesWaiting { return try recordTool(event.sessionID, tool: event.tool, at: event.observedAt) }
+        return try db.write { db in
             if let completion = event.completion {
                 try db.execute(sql: """
                     INSERT OR IGNORE INTO codexCompletions (id, sessionID, cwd, surface, observedAt) VALUES (?, ?, ?, ?, ?)
@@ -169,16 +258,18 @@ public final class MonitorStore: Sendable {
                 if db.changesCount == 0 {
                     // ⚠️ A Stop continuation may submit another prompt under the same turn ID.
                     let resumed = try Bool.fetchOne(db, sql: """
-                        SELECT 1 FROM agentSessions WHERE provider = ? AND nativeID = ? AND state = ? AND turnID = ?
+                        SELECT 1 FROM agentSessions WHERE provider = ? AND nativeID = ? AND state IN (?, ?) AND turnID = ?
                         """, arguments: [
-                            event.sessionID.provider.rawValue, event.sessionID.nativeID, AgentSessionState.running.rawValue, event.turnID,
+                            event.sessionID.provider.rawValue, event.sessionID.nativeID,
+                            AgentSessionState.running.rawValue, AgentSessionState.waiting.rawValue, event.turnID,
                         ]) ?? false
                     guard resumed else { return false }
                 }
             }
             try Self.recordSession(
                 in: db, id: event.sessionID, cwd: event.cwd, surface: event.surface,
-                state: event.state, observedAt: event.observedAt, stopID: nil, turnID: event.turnID
+                state: event.state, observedAt: event.observedAt, stopID: nil,
+                turnID: event.turnID, waitingTool: event.tool
             )
             return db.changesCount == 1
         }
@@ -208,20 +299,119 @@ public final class MonitorStore: Sendable {
     public func sessions() throws -> [AgentSession] {
         try db.read { db in
             let rows = try Row.fetchAll(db, sql: """
-                SELECT * FROM agentSessions
-                ORDER BY (state = 'ended'), observedAt DESC LIMIT 60
+                SELECT * FROM agentSessions WHERE dismissedAt IS NULL
+                ORDER BY (state = 'ended'), (state = 'waiting') DESC, observedAt DESC LIMIT 60
                 """)
-            return try rows.compactMap { row in
-                guard let provider = AgentProvider(rawValue: row["provider"]),
-                      let surface = AgentSurface(rawValue: row["surface"]),
-                      let state = AgentSessionState(rawValue: row["state"]) else { return nil }
-                let stopID: String? = row["lastStopID"]
-                let activity = try stopID.flatMap { try Self.activity($0, in: db) }
-                return AgentSession(
-                    id: AgentSessionID(provider: provider, nativeID: row["nativeID"]), surface: surface,
-                    cwd: row["cwd"], state: state, observedAt: row["observedAt"], latestResponse: activity
-                )
-            }
+            return try rows.compactMap { try Self.session(from: $0, in: db) }
+        }
+    }
+
+    /// Listeden kaldırılan oturumlar dahil, sağlayıcıdan gelen son olayın zamanı.
+    public func lastEvent(from provider: AgentProvider) throws -> Date? {
+        try db.read { db in
+            try Date.fetchOne(
+                db, sql: "SELECT max(observedAt) FROM agentSessions WHERE provider = ?", arguments: [provider.rawValue]
+            )
+        }
+    }
+
+    /// Oturumu yalnızca listeden gizler. Yeni bir istek veya onay beklentisi onu geri getirir.
+    public func dismiss(_ id: AgentSessionID) throws {
+        try db.write { db in
+            try db.execute(
+                sql: "UPDATE agentSessions SET dismissedAt = ? WHERE provider = ? AND nativeID = ?",
+                arguments: [Date.now, id.provider.rawValue, id.nativeID]
+            )
+        }
+    }
+
+    public func dismissEnded() throws {
+        try db.write { db in
+            try db.execute(
+                sql: "UPDATE agentSessions SET dismissedAt = ? WHERE state = ? AND dismissedAt IS NULL",
+                arguments: [Date.now, AgentSessionState.ended.rawValue]
+            )
+        }
+    }
+
+    public func session(_ id: AgentSessionID) throws -> AgentSession? {
+        try db.read { db in
+            try Row.fetchOne(
+                db, sql: "SELECT * FROM agentSessions WHERE provider = ? AND nativeID = ?",
+                arguments: [id.provider.rawValue, id.nativeID]
+            ).flatMap { try Self.session(from: $0, in: db) }
+        }
+    }
+
+    public func unnotifiedWaiting() throws -> [AgentSession] {
+        try db.read { db in
+            try Row.fetchAll(db, sql: """
+                SELECT * FROM agentSessions WHERE state = ? AND waitingNotifiedAt IS NULL
+                ORDER BY observedAt LIMIT 20
+                """, arguments: [AgentSessionState.waiting.rawValue]).compactMap { try Self.session(from: $0, in: db) }
+        }
+    }
+
+    public func markWaitingNotified(_ session: AgentSession) throws {
+        try db.write { db in
+            // Bu arada yeni bir onay isteği geldiyse onun bildirimi ayrıca gönderilir.
+            try db.execute(sql: """
+                UPDATE agentSessions SET waitingNotifiedAt = ?
+                WHERE provider = ? AND nativeID = ? AND state = ? AND observedAt = ?
+                """, arguments: [
+                    Date.now, session.id.provider.rawValue, session.id.nativeID,
+                    AgentSessionState.waiting.rawValue, session.observedAt,
+                ])
+        }
+    }
+
+    /// Bir günden eski kayıtlar için bildirim üretmez. Uygulama uzun süre kapalı kalmış olabilir.
+    public func unnotifiedStalled(at date: Date = .now) throws -> [AgentSession] {
+        try db.read { db in
+            try Row.fetchAll(db, sql: """
+                SELECT * FROM agentSessions
+                WHERE state = ? AND dismissedAt IS NULL AND stalledNotifiedAt IS NULL
+                AND COALESCE(activityAt, observedAt) BETWEEN ? AND ? ORDER BY observedAt LIMIT 20
+                """, arguments: [
+                    AgentSessionState.running.rawValue, date.addingTimeInterval(-86_400),
+                    date.addingTimeInterval(-AgentSession.stallInterval),
+                ]).compactMap { try Self.session(from: $0, in: db) }
+        }
+    }
+
+    public func markStalledNotified(_ session: AgentSession) throws {
+        try db.write { db in
+            // Bu arada hareket geldiyse sonraki duraklama için yeniden bildirim gönderilebilir.
+            try db.execute(sql: """
+                UPDATE agentSessions SET stalledNotifiedAt = ?
+                WHERE provider = ? AND nativeID = ? AND state = ? AND COALESCE(activityAt, observedAt) = ?
+                """, arguments: [
+                    Date.now, session.id.provider.rawValue, session.id.nativeID,
+                    AgentSessionState.running.rawValue, session.lastActivityAt,
+                ])
+        }
+    }
+
+    /// Biten bir aracı hareket olarak kaydeder. Bekleyen onay bu araca aitse onu da kapatır.
+    private func recordTool(_ id: AgentSessionID, tool: String?, at date: Date) throws -> Bool {
+        try db.write { db in
+            // Paralel çalışan başka bir aracın bitmesi bekleyen onayı kapatmaz.
+            try db.execute(sql: """
+                UPDATE agentSessions SET state = ?, observedAt = ?, activityAt = ?, stalledNotifiedAt = NULL,
+                    waitingTool = NULL, waitingNotifiedAt = NULL
+                WHERE provider = ? AND nativeID = ? AND state = ? AND waitingTool IS ? AND observedAt <= ?
+                """, arguments: [
+                    AgentSessionState.running.rawValue, date, date, id.provider.rawValue, id.nativeID,
+                    AgentSessionState.waiting.rawValue, tool, date,
+                ])
+            if db.changesCount == 1 { return true }
+            try db.execute(sql: """
+                UPDATE agentSessions SET activityAt = ?, stalledNotifiedAt = NULL
+                WHERE provider = ? AND nativeID = ? AND state = ? AND COALESCE(activityAt, observedAt) <= ?
+                """, arguments: [
+                    date, id.provider.rawValue, id.nativeID, AgentSessionState.running.rawValue, date,
+                ])
+            return false
         }
     }
 
@@ -255,10 +445,40 @@ public final class MonitorStore: Sendable {
         }
     }
 
-    public func claim(stopID: String, target: UUID?, repo: GitContext, scope: ReviewScope) throws -> StoredReview? {
+    public func unnotifiedClaudeReviews() throws -> [Activity] {
+        try db.read { db in
+            try String.fetchAll(db, sql: """
+                SELECT stopID FROM reviews
+                WHERE reviewer = ? AND resultNotifiedAt IS NULL AND state IN (?, ?, ?) ORDER BY createdAt LIMIT 20
+                """, arguments: [
+                    Reviewer.claude.rawValue, ReviewState.completed.rawValue,
+                    ReviewState.failed.rawValue, ReviewState.unknown.rawValue,
+                ]).compactMap { try Self.activity($0, in: db) }
+        }
+    }
+
+    public func markReviewNotified(_ stopID: String) throws {
+        try db.write { db in
+            try db.execute(sql: "UPDATE reviews SET resultNotifiedAt = ? WHERE stopID = ?", arguments: [Date.now, stopID])
+        }
+    }
+
+    /// Tamamlanmayan Claude incelemesini kaldırır ve aynı yanıt için yeni bir review açılabilmesini sağlar.
+    public func discardFailedReview(_ stopID: String) throws {
+        try db.write { db in
+            try db.execute(
+                sql: "DELETE FROM reviews WHERE stopID = ? AND reviewer = ? AND state IN (?, ?)",
+                arguments: [stopID, Reviewer.claude.rawValue, ReviewState.failed.rawValue, ReviewState.unknown.rawValue]
+            )
+        }
+    }
+
+    public func claim(
+        stopID: String, target: UUID?, repo: GitContext, scope: ReviewScope, reviewer: Reviewer = .codex
+    ) throws -> StoredReview? {
         try db.write { db in
             let review = StoredReview(
-                stopID: stopID, targetID: target?.uuidString.lowercased() ?? "", newThread: target == nil, repository: repo.root,
+                stopID: stopID, targetID: target?.uuidString.lowercased() ?? "", newThread: target == nil, reviewer: reviewer, repository: repo.root,
                 branch: repo.branch, scope: scope, createdAt: .now,
                 state: .sending, receiptID: nil, turnID: nil, issue: nil
             )
@@ -343,6 +563,19 @@ public final class MonitorStore: Sendable {
         }
     }
 
+    private static func session(from row: Row, in db: Database) throws -> AgentSession? {
+        guard let provider = AgentProvider(rawValue: row["provider"]),
+              let surface = AgentSurface(rawValue: row["surface"]),
+              let state = AgentSessionState(rawValue: row["state"]) else { return nil }
+        let stopID: String? = row["lastStopID"]
+        return AgentSession(
+            id: AgentSessionID(provider: provider, nativeID: row["nativeID"]), surface: surface,
+            cwd: row["cwd"], state: state, observedAt: row["observedAt"],
+            latestResponse: try stopID.flatMap { try Self.activity($0, in: db) }, waitingTool: row["waitingTool"],
+            lastActivityAt: row["activityAt"] ?? row["observedAt"]
+        )
+    }
+
     private static func activity(_ id: String, in db: Database) throws -> Activity? {
         guard let row = try Row.fetchOne(db, sql: "SELECT * FROM stops WHERE id = ?", arguments: [id]) else {
             return nil
@@ -360,19 +593,22 @@ public final class MonitorStore: Sendable {
 
     private static func recordSession(
         in db: Database, id: AgentSessionID, cwd: String, surface: AgentSurface,
-        state: AgentSessionState, observedAt: Date, stopID: String?, turnID: String? = nil
+        state: AgentSessionState, observedAt: Date, stopID: String?, turnID: String? = nil, waitingTool: String? = nil
     ) throws {
         try db.execute(sql: """
-            INSERT INTO agentSessions (provider, nativeID, surface, cwd, state, observedAt, lastStopID, turnID)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO agentSessions (provider, nativeID, surface, cwd, state, observedAt, lastStopID, turnID, waitingTool, activityAt)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT (provider, nativeID) DO UPDATE SET
                 surface = CASE WHEN excluded.surface = 'unknown' THEN agentSessions.surface ELSE excluded.surface END,
                 cwd = excluded.cwd, state = excluded.state, observedAt = excluded.observedAt,
-                lastStopID = COALESCE(excluded.lastStopID, agentSessions.lastStopID), turnID = excluded.turnID
+                lastStopID = COALESCE(excluded.lastStopID, agentSessions.lastStopID), turnID = excluded.turnID,
+                waitingTool = excluded.waitingTool, waitingNotifiedAt = NULL,
+                activityAt = excluded.activityAt, stalledNotifiedAt = NULL,
+                dismissedAt = CASE WHEN excluded.state IN ('running', 'waiting') THEN NULL ELSE agentSessions.dismissedAt END
             WHERE excluded.observedAt >= agentSessions.observedAt
             """, arguments: [
                 id.provider.rawValue, id.nativeID, surface.rawValue,
-                cwd, state.rawValue, observedAt, stopID, turnID,
+                cwd, state.rawValue, observedAt, stopID, turnID, state == .waiting ? waitingTool : nil, observedAt,
             ])
     }
 

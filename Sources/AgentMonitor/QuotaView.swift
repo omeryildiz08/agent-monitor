@@ -69,10 +69,8 @@ struct QuotaView: View {
                         .font(.callout).foregroundStyle(.secondary)
                 } else if let error {
                     Text(error).font(.callout).foregroundStyle(.secondary)
-                } else if provider == .claude {
-                    claudeInstructions
                 } else {
-                    Text("Codex bu hesap için gösterilecek bir kota penceresi döndürmedi.")
+                    Text("\(provider.rawValue) bu hesap için gösterilecek bir kota penceresi döndürmedi.")
                         .font(.callout).foregroundStyle(.secondary)
                 }
             }
@@ -84,7 +82,8 @@ struct QuotaView: View {
                     .font(.callout)
                 Spacer()
                 if provider == .claude && (claudeStatus == .connected || claudeStatus == .needsUpdate) {
-                    Button("Aktarımı kapat") { setClaudeQuota(false) }
+                    Button("Durum satırını kaldır") { removeClaudeStatusLine() }
+                        .help("Kota artık doğrudan okunuyor. Terminal’deki Agent Monitor durum satırını kaldırabilirsin.")
                         .buttonStyle(.borderless)
                         .disabled(editingClaude)
                 }
@@ -92,27 +91,6 @@ struct QuotaView: View {
         }
         .task(id: Request(provider: provider, version: refreshVersion)) {
             await load(provider)
-        }
-    }
-
-    @ViewBuilder
-    private var claudeInstructions: some View {
-        switch claudeStatus {
-        case .disconnected, .needsUpdate:
-            Text("Kota, desteklenen Claude planlarında Terminal’deki Claude Code durum satırından gelir.")
-                .font(.callout).foregroundStyle(.secondary)
-            Button(claudeStatus == .needsUpdate ? "Aktarımı güncelle" : "Kota aktarımını aç") { setClaudeQuota(true) }
-                .buttonStyle(.bordered)
-                .disabled(editingClaude)
-        case .connected:
-            Text("İlk ölçüm için Terminal’de bir Claude yanıtının tamamlanmasını bekle.")
-                .font(.callout).foregroundStyle(.secondary)
-        case .custom:
-            Text("Claude Code’da özel bir durum satırı etkin. Hesap kullanımını resmî kota ekranından aç.")
-                .font(.callout).foregroundStyle(.secondary)
-        case nil:
-            Text("Claude Code kota ölçümü bekleniyor.")
-                .font(.callout).foregroundStyle(.secondary)
         }
     }
 
@@ -140,27 +118,34 @@ struct QuotaView: View {
             }
         case .claude:
             while !Task.isCancelled {
+                claudeStatus = try? model.claudeQuotaStatus()
+                if snapshot == nil { snapshot = try? model.claudeAccountQuota() }
+                loading = snapshot == nil
                 do {
-                    claudeStatus = try model.claudeQuotaStatus()
-                    snapshot = claudeStatus == .custom || claudeStatus == .disconnected ? nil : try model.claudeAccountQuota()
+                    let value = try await model.liveClaudeQuota()
+                    guard !Task.isCancelled else { return }
+                    snapshot = value.windows.isEmpty ? nil : value
                     error = nil
                 } catch {
-                    snapshot = nil
+                    guard !Task.isCancelled else { return }
+                    // Canlı sorgu çalışmazsa Terminal durum satırının son ölçümü kullanılır.
+                    snapshot = try? model.claudeAccountQuota()
                     self.error = error.localizedDescription
                 }
-                try? await Task.sleep(for: .seconds(5))
+                loading = false
+                try? await Task.sleep(for: .seconds(180))
             }
         case .gemini:
             break
         }
     }
 
-    private func setClaudeQuota(_ enabled: Bool) {
+    private func removeClaudeStatusLine() {
         editingClaude = true
         Task {
             defer { editingClaude = false }
             do {
-                try await model.setClaudeQuotaEnabled(enabled)
+                try await model.setClaudeQuotaEnabled(false)
                 refreshVersion += 1
             } catch {
                 if provider == .claude { self.error = error.localizedDescription }
@@ -175,12 +160,12 @@ private struct QuotaMeter: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
             HStack {
-                Text(period).font(.callout.weight(.medium))
+                Text(window.title).font(.callout.weight(.medium))
                 Spacer()
                 if window.hasCurrentValue(at: .now) {
                     Text("%\(Int(window.remainingPercent.rounded())) kaldı")
                         .font(.system(.callout, design: .monospaced).weight(.semibold))
-                        .foregroundStyle(.teal)
+                        .foregroundStyle(tint)
                 } else {
                     Text("Yeni ölçüm bekleniyor")
                         .font(.caption).foregroundStyle(.secondary)
@@ -188,8 +173,8 @@ private struct QuotaMeter: View {
             }
             if window.hasCurrentValue(at: .now) {
                 ProgressView(value: window.remainingPercent, total: 100)
-                    .tint(.teal)
-                    .accessibilityLabel(period)
+                    .tint(tint)
+                    .accessibilityLabel(window.title)
                     .accessibilityValue("Yüzde \(Int(window.remainingPercent.rounded())) kaldı")
             }
             if let reset = window.resetsAt, reset > .now {
@@ -199,11 +184,11 @@ private struct QuotaMeter: View {
         }
     }
 
-    private var period: String {
-        guard let minutes = window.durationMinutes else { return "Kota penceresi" }
-        if minutes == 10_080 { return "Haftalık" }
-        if minutes % 1_440 == 0 { return "\(minutes / 1_440) gün" }
-        if minutes % 60 == 0 { return "\(minutes / 60) saat" }
-        return "\(minutes) dakika"
+    private var tint: Color {
+        switch window.alertThreshold {
+        case 5: .red
+        case 20: .orange
+        default: .teal
+        }
     }
 }

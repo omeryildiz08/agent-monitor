@@ -65,6 +65,7 @@ struct MonitorMenu: View {
                 Label(feedback, systemImage: "exclamationmark.circle")
                     .font(.callout)
                     .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
             }
 
             if model.canConfigureProviders {
@@ -83,9 +84,18 @@ struct MonitorMenu: View {
                 }
                 .frame(maxWidth: .infinity, minHeight: 106)
             } else {
-                Text("Oturumlar")
-                    .font(.callout.weight(.medium))
-                    .foregroundStyle(.secondary)
+                HStack {
+                    Text("Oturumlar")
+                        .font(.callout.weight(.medium))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    if model.sessions.contains(where: { $0.state == .ended }) {
+                        Button("Kapananları kaldır", action: model.dismissEnded)
+                            .buttonStyle(.borderless)
+                            .font(.callout)
+                            .help("Kapanan oturumları yalnızca bu listeden kaldırır.")
+                    }
+                }
                 if model.sessions.count <= 3 {
                     sessionRows
                 } else {
@@ -129,9 +139,10 @@ struct MonitorMenu: View {
                     }
                 }
             }
-            if model.codexConnection == .installed && !model.sessions.contains(where: { $0.id.provider == .codex }) {
-                Text("Codex’te /hooks ile Agent Monitor komutlarını onayla.")
+            if model.codexAwaitsApproval {
+                Text("Son adım: Terminal’de Codex’i aç, /hooks yaz ve Agent Monitor komutlarını onayla. Onaylamazsan Codex oturumları ve bildirimleri eksik kalır.")
                     .font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
     }
@@ -181,6 +192,32 @@ private struct SessionRow: View {
                     .font(.caption.weight(.medium))
                     .foregroundStyle(tint)
                     .help("Son gözlenen oturum durumu")
+                Button { model.dismiss(session) } label: {
+                    Image(systemName: "xmark").font(.caption)
+                        .frame(width: 20, height: 18)
+                        .contentShape(.rect)
+                }
+                .buttonStyle(.borderless)
+                .accessibilityLabel("Listeden kaldır")
+                .help("Listeden kaldır. Sohbet silinmez, yeni bir mesajla geri gelir.")
+            }
+            if let label = model.labels[session.id], let text = label.title ?? label.branch {
+                Label(text, systemImage: label.title == nil ? "arrow.triangle.branch" : "text.bubble")
+                    .font(.callout)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .help(label.branch.map { "\(text)\nBranch: \($0)" } ?? text)
+            }
+            if session.isStalled() {
+                Label("\(session.minutesIdle()) dakikadır hareket yok", systemImage: "zzz")
+                    .font(.callout.weight(.medium))
+                    .foregroundStyle(.orange)
+                    .help("Agent kapanmış, uzun bir komut çalıştırıyor veya takılmış olabilir.")
+            }
+            if let message = session.waitingMessage {
+                Label(message, systemImage: "hand.raised.fill")
+                    .font(.callout.weight(.medium))
+                    .foregroundStyle(.orange)
             }
             HStack {
                 Text(session.surface == .unknown ? session.id.provider.title : "\(session.id.provider.title) · \(session.surface.title)")
@@ -200,10 +237,15 @@ private struct SessionRow: View {
                     if let review = response.review {
                         Button("Review ayrıntıları") { model.openReview(response.id) }
                             .buttonStyle(.bordered)
-                        ReviewBadge(state: review.state)
+                        ReviewBadge(state: review.state, reviewer: review.reviewer)
                     } else if session.canPrepareReview {
+                        Button("Claude’a incelet", systemImage: "sparkles") { model.reviewWithClaude(response.id) }
+                            .buttonStyle(.bordered)
+                            .disabled(model.isSending(response.id))
+                            .help("Bu oturumun bağlamını taşıyan ayrı ve salt okunur bir Claude subagent’ı başlatır.")
                         Button("Review hazırla") { model.openReview(response.id) }
                             .buttonStyle(.bordered)
+                            .help("Kapsamı ve hedefi seç.")
                     }
                 }
                 Spacer()
@@ -239,7 +281,7 @@ private struct SessionRow: View {
         switch session.state {
         case .responseReady: accent
         case .running: .green
-        case .interrupted, .failed: .orange
+        case .waiting, .interrupted, .failed: .orange
         case .opened, .ended: .secondary
         }
     }
@@ -258,17 +300,19 @@ struct ReviewView: View {
     @State private var scope: ReviewScope = .workingTree
     @State private var error: String?
     @State private var loading = false
+    @State private var result: String?
 
     private var review: StoredReview? { model.activity(stop.id)?.review }
     private var destination: ReviewDestination? {
         switch mode {
         case .existing: targetID.map(ReviewDestination.existing)
         case .new: .new
+        case .claude: .claude
         }
     }
 
     private enum DestinationMode: Hashable {
-        case existing, new
+        case existing, new, claude
     }
 
     var body: some View {
@@ -278,7 +322,7 @@ struct ReviewView: View {
                     .font(.title3.weight(.semibold))
                 Spacer()
                 if let review {
-                    ReviewBadge(state: review.state)
+                    ReviewBadge(state: review.state, reviewer: review.reviewer)
                 } else {
                     Text("Review’a hazır").font(.callout).foregroundStyle(.secondary)
                 }
@@ -303,6 +347,10 @@ struct ReviewView: View {
             guard review == nil else { return }
             await loadGit()
             await loadThreads()
+        }
+        .task(id: review?.state) {
+            guard let review, review.state == .completed else { return result = nil }
+            result = await model.reviewResult(review)
         }
     }
 
@@ -333,24 +381,37 @@ struct ReviewView: View {
                     .keyboardShortcut(.cancelAction)
                 Spacer()
                 if model.isSending(stop.id) { ProgressView().controlSize(.small) }
-                Button(mode == .new ? "Yeni sohbette incele" : "Kuyruğa gönder", action: send)
+                Button(sendTitle, action: send)
                     .buttonStyle(.borderedProminent)
                     .disabled(destination == nil || git == nil || model.isSending(stop.id) || (scope == .lastCommit && git?.head == nil))
             }
         }
     }
 
+    private var sendTitle: String {
+        switch mode {
+        case .existing: "Kuyruğa gönder"
+        case .new: "Yeni sohbette incele"
+        case .claude: "Claude’a incelet"
+        }
+    }
+
     private var destinationPicker: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Picker("Codex hedefi", selection: $mode) {
-                Text("Geçmiş sohbet").tag(DestinationMode.existing)
-                Text("Yeni sohbet").tag(DestinationMode.new)
+            Picker("Hedef", selection: $mode) {
+                Text("Codex sohbeti").tag(DestinationMode.existing)
+                Text("Yeni Codex").tag(DestinationMode.new)
+                Text("Claude subagent").tag(DestinationMode.claude)
             }
             .pickerStyle(.segmented)
 
             if mode == .new {
                 Text("İnceleme, bu çalışma ağacında ayrı ve salt okunur bir Codex sohbetinde çalışır.")
                     .font(.callout).foregroundStyle(.secondary)
+            } else if mode == .claude {
+                Text("İnceleme, bu oturumun bağlamını taşıyan ayrı ve salt okunur bir Claude kopyasında çalışır. Asıl oturum değişmez, Claude kotan kullanılır.")
+                    .font(.callout).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             } else {
                 historyPicker
             }
@@ -401,7 +462,7 @@ struct ReviewView: View {
             metadata("Repo", review.repository)
             metadata("Branch", review.branch)
             metadata("Kapsam", review.scope.title)
-            metadata("Hedef", review.newThread ? "Yeni Codex sohbeti" : "Mevcut Codex sohbeti")
+            metadata("Hedef", review.reviewer == .claude ? "Claude subagent" : review.newThread ? "Yeni Codex sohbeti" : "Mevcut Codex sohbeti")
             metadata("Review referansı", review.reference)
 
             if review.newThread {
@@ -414,7 +475,29 @@ struct ReviewView: View {
                 Text(issue).font(.callout).foregroundStyle(.orange).textSelection(.enabled)
             }
 
-            if let id = review.targetThreadID, !review.newThread || !model.isSending(stop.id) {
+            if let result {
+                ScrollView {
+                    Text(result).font(.callout).textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .frame(height: 260)
+                .padding(10)
+                .background(.primary.opacity(0.05), in: .rect(cornerRadius: 8))
+                Button("Sonucu kopyala", systemImage: "doc.on.doc") { model.copy(result) }
+            }
+
+            if review.reviewer == .claude {
+                HStack {
+                    if review.canRetry && !model.isSending(stop.id) {
+                        Button("Yeniden dene", systemImage: "arrow.clockwise", action: retry)
+                    }
+                    if let id = review.targetThreadID, !model.isSending(stop.id) {
+                        Button("İncelemeyi VS Code’da aç", systemImage: "arrow.up.right") {
+                            model.openClaude(sessionID: id.uuidString)
+                        }
+                    }
+                }
+            } else if let id = review.targetThreadID, !review.newThread || !model.isSending(stop.id) {
                 Button("Sohbeti VS Code’da aç", systemImage: "arrow.up.right") {
                     model.openCodex(threadID: id)
                 }
@@ -426,12 +509,12 @@ struct ReviewView: View {
     private func newReviewStatus(_ review: StoredReview) -> some View {
         switch review.state {
         case .sending:
-            ProgressView("Yeni Codex sohbeti açılıyor…").controlSize(.small)
+            ProgressView(review.reviewer == .claude ? "Claude subagent başlatılıyor…" : "Yeni Codex sohbeti açılıyor…").controlSize(.small)
         case .started:
             if model.isSending(stop.id) {
-                ProgressView("Codex bu oturumda inceleme yapıyor…").controlSize(.small)
+                ProgressView(review.reviewer == .claude ? "Claude subagent inceleme yapıyor…" : "Codex bu oturumda inceleme yapıyor…").controlSize(.small)
             } else {
-                Text("Başlatılan incelemenin güncel durumunu Codex sohbetinden kontrol et.")
+                Text("Başlatılan incelemenin güncel durumunu \(review.reviewer.title) sohbetinden kontrol et.")
                     .font(.callout).foregroundStyle(.secondary)
             }
         case .completed:
@@ -474,6 +557,13 @@ struct ReviewView: View {
     private func confirm(_ state: ReviewState) {
         do { try model.confirm(stop.id, state: state) }
         catch { self.error = error.localizedDescription }
+    }
+
+    private func retry() {
+        do {
+            try model.discardFailedReview(stop.id)
+            model.reviewWithClaude(stop.id)
+        } catch { self.error = error.localizedDescription }
     }
 
     private func loadGit() async {
@@ -528,13 +618,14 @@ struct ReviewView: View {
 
 private struct ReviewBadge: View {
     let state: ReviewState
+    let reviewer: Reviewer
 
     private var label: String {
         switch state {
         case .sending: "Gönderiliyor"
         case .queued: "Kuyruğa alındı"
         case .visible: "VS Code’da görüldü"
-        case .started: "Review başladı"
+        case .started: reviewer == .claude ? "Claude inceliyor" : "Review başladı"
         case .completed: "Review tamamlandı"
         case .failed: "Review hatası"
         case .unknown: "Teslimat belirsiz"
