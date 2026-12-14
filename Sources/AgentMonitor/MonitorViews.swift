@@ -62,18 +62,24 @@ struct MonitorMenu: View {
                 Text("Oturumlar")
                     .font(.callout.weight(.medium))
                     .foregroundStyle(.secondary)
-                ScrollView {
-                    VStack(spacing: 8) {
-                        ForEach(model.sessions) { session in
-                            SessionRow(session: session, model: model)
-                        }
-                    }
+                if model.sessions.count <= 3 {
+                    sessionRows
+                } else {
+                    ScrollView { sessionRows }
+                        .frame(height: 320)
                 }
-                .frame(maxHeight: 410)
             }
         }
         .padding(16)
         .task { model.refreshClaudeConnection() }
+    }
+
+    private var sessionRows: some View {
+        VStack(spacing: 8) {
+            ForEach(model.sessions) { session in
+                SessionRow(session: session, model: model)
+            }
+        }
     }
 
     private var claudeConnection: some View {
