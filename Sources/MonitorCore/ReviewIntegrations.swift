@@ -138,10 +138,7 @@ public struct ReviewDispatch: Sendable {
     @discardableResult
     public func send(stop: ClaudeStop, target: UUID, preview: GitContext, scope: ReviewScope) throws -> Bool {
         let cli = try CodexClient(options: options)
-        guard try GitContext.read(in: stop.cwd) == preview else {
-            throw MonitorError("Git bağlamı değişti. Yeni kapsamı kontrol edip tekrar onayla.")
-        }
-        let message = try preview.reviewMessage(scope: scope, reference: String(stop.id.prefix(12)))
+        let message = try validatedMessage(stop: stop, preview: preview, scope: scope)
         guard let review = try store.claim(stopID: stop.id, target: target, repo: preview, scope: scope) else {
             return false
         }
@@ -154,6 +151,38 @@ public struct ReviewDispatch: Sendable {
         }
         try store.finish(review.stopID, receipt: receipt)
         return true
+    }
+
+    @discardableResult
+    public func sendNew(stop: ClaudeStop, preview: GitContext, scope: ReviewScope) throws -> Bool {
+        let cli = try CodexClient(options: options)
+        let message = try validatedMessage(stop: stop, preview: preview, scope: scope)
+        guard try store.claim(stopID: stop.id, target: nil, repo: preview, scope: scope) != nil else { return false }
+
+        let result: CodexTurnResult
+        do {
+            result = try cli.runNewReview(message: message, repository: preview.root) { id in
+                try store.assignNewThread(stop.id, threadID: id)
+            } turnStarted: { id in
+                try store.recordNewTurn(stop.id, turnID: id)
+            }
+        } catch {
+            let state: ReviewState = error is CodexRequestError ? .failed : .unknown
+            try store.finishNewReview(stop.id, state: state, issue: error.localizedDescription)
+            return true
+        }
+
+        let state: ReviewState = result.status == "completed" ? .completed : .failed
+        let issue = result.issue ?? (result.status == "interrupted" ? "Codex inceleme turunu kesti." : nil)
+        try store.finishNewReview(stop.id, state: state, turnID: result.id, issue: issue.map { String($0.prefix(260)) })
+        return true
+    }
+
+    private func validatedMessage(stop: ClaudeStop, preview: GitContext, scope: ReviewScope) throws -> String {
+        guard try GitContext.read(in: stop.cwd) == preview else {
+            throw MonitorError("Git bağlamı değişti. Yeni kapsamı kontrol edip tekrar onayla.")
+        }
+        return try preview.reviewMessage(scope: scope, reference: String(stop.id.prefix(12)))
     }
 }
 

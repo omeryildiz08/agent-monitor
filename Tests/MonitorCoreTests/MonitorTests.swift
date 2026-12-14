@@ -3,6 +3,40 @@ import MonitorCore
 import Testing
 
 struct MonitorTests {
+    @Test func codexHistoryFiltersTheWorkspaceAndNewReviewStartsOnce() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let store = try MonitorStore(directory: fixture.data)
+        let stop = try #require(try ClaudeStop.decode(fixture.payload(message: "Hazır.")))
+        try store.ingest(stop)
+        let preview = try GitContext.read(in: fixture.repo.path)
+        let existingID = UUID()
+        let newID = UUID()
+        let executable = try fixture.appServer(existingID: existingID, newID: newID)
+        let options = MonitorOptions(arguments: ["--codex-cli", executable.path])
+        let client = try CodexClient(options: options)
+
+        let page = try client.threads(repo: preview, cwd: stop.cwd)
+        #expect(page.threads.map(\.id) == [existingID])
+        #expect(page.threads.first?.title == "Önceki inceleme")
+        #expect(page.nextCursor == "older")
+        let older = try client.threads(repo: preview, cwd: stop.cwd, cursor: "older")
+        #expect(older.threads.isEmpty && older.nextCursor == nil)
+
+        let dispatch = ReviewDispatch(store: store, options: options)
+        async let first = dispatch.sendNew(stop: stop, preview: preview, scope: .workingTree)
+        async let second = dispatch.sendNew(stop: stop, preview: preview, scope: .workingTree)
+        let sends = try await [first, second]
+        #expect(sends.count(where: { $0 }) == 1)
+        let review = try store.activity(stop.id)?.review
+        #expect(review?.newThread == true)
+        #expect(review?.targetThreadID == newID)
+        #expect(review?.turnID == "review-turn")
+        #expect(review?.state == .completed)
+        #expect(review?.receiptID == nil)
+        #expect(try String(contentsOf: fixture.repo.appending(path: "calls"), encoding: .utf8) == "start\n")
+    }
+
     @Test func userConnectionPreservesExistingHooksAndRemovesOnlyItsOwn() throws {
         let fixture = try Fixture()
         defer { fixture.remove() }
@@ -204,6 +238,55 @@ private struct Fixture {
         esac
         printf 'call\\n' >> calls
         printf 'Queued message %s for thread %s.\\n' '\(receipt.uuidString)' "\(target)"
+        """
+        try script.write(to: file, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: file.path)
+        return file
+    }
+
+    func appServer(existingID: UUID, newID: UUID) throws -> URL {
+        let file = root.appending(path: "codex-app-server")
+        let script = """
+        #!/usr/bin/python3
+        import json, os, sys
+        assert sys.argv[1:] == ["app-server", "--stdio"]
+        cwd = os.getcwd()
+        def emit(value):
+            print(json.dumps(value), flush=True)
+        for line in sys.stdin:
+            request = json.loads(line)
+            method = request["method"]
+            params = request.get("params", {})
+            if method == "initialized":
+                continue
+            elif method == "initialize":
+                response = {}
+            elif method == "thread/list":
+                assert cwd in params["cwd"] and params["currentAccountOnly"]
+                response = {"data": []}
+                if "cursor" not in params:
+                    response = {"data": [
+                        {"id": "\(existingID)", "cwd": cwd, "name": " Önceki    inceleme ", "updatedAt": 42},
+                        {"id": "\(UUID())", "cwd": "/another-workspace", "name": "Başka proje", "updatedAt": 43}
+                    ], "nextCursor": "older"}
+            elif method == "thread/start":
+                assert params["cwd"] == cwd and params["sandbox"] == "read-only"
+                assert params["approvalPolicy"] == "never"
+                with open("calls", "a") as calls:
+                    calls.write("start\\n")
+                response = {"thread": {"id": "\(newID.uuidString.lowercased())"}}
+            elif method == "turn/start":
+                assert params["threadId"] == "\(newID.uuidString.lowercased())"
+                assert params["sandboxPolicy"] == {"type": "readOnly", "networkAccess": False}
+                assert params["input"][0]["text"].startswith("Agent Monitor · Review ")
+                turn = {"id": "review-turn", "status": "inProgress"}
+                emit({"method": "turn/completed", "params": {
+                    "threadId": params["threadId"], "turn": {**turn, "status": "completed"}
+                }})
+                response = {"turn": turn}
+            else:
+                raise AssertionError(method)
+            emit({"id": request["id"], "result": response})
         """
         try script.write(to: file, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: file.path)

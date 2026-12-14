@@ -2,7 +2,7 @@ import Foundation
 import GRDB
 
 public enum ReviewState: String, Codable, Sendable {
-    case sending, queued, visible, started, unknown
+    case sending, queued, visible, started, completed, failed, unknown
 }
 
 public struct Activity: Identifiable, Sendable {
@@ -15,14 +15,17 @@ public struct StoredReview: Codable, FetchableRecord, PersistableRecord, Sendabl
     public static let databaseTableName = "reviews"
     public let stopID: String
     public let targetID: String
+    public let newThread: Bool
     public let repository: String
     public let branch: String
     public let scope: ReviewScope
     public let createdAt: Date
     public var state: ReviewState
     public var receiptID: String?
+    public var turnID: String?
     public var issue: String?
     public var reference: String { String(stopID.prefix(12)) }
+    public var targetThreadID: UUID? { UUID(uuidString: targetID) }
 }
 
 public final class MonitorStore: Sendable {
@@ -81,6 +84,12 @@ public final class MonitorStore: Sendable {
                 )
                 WHERE position = 1
                 """, arguments: [AgentProvider.claude.rawValue, AgentSessionState.responseReady.rawValue])
+        }
+        migrator.registerMigration("review-destinations") { db in
+            try db.alter(table: "reviews") { table in
+                table.add(column: "newThread", .boolean).notNull().defaults(to: false)
+                table.add(column: "turnID", .text)
+            }
         }
         try migrator.migrate(db)
     }
@@ -161,15 +170,45 @@ public final class MonitorStore: Sendable {
         }
     }
 
-    public func claim(stopID: String, target: UUID, repo: GitContext, scope: ReviewScope) throws -> StoredReview? {
+    public func claim(stopID: String, target: UUID?, repo: GitContext, scope: ReviewScope) throws -> StoredReview? {
         try db.write { db in
             let review = StoredReview(
-                stopID: stopID, targetID: target.uuidString.lowercased(), repository: repo.root,
+                stopID: stopID, targetID: target?.uuidString.lowercased() ?? "", newThread: target == nil, repository: repo.root,
                 branch: repo.branch, scope: scope, createdAt: .now,
-                state: .sending, receiptID: nil, issue: nil
+                state: .sending, receiptID: nil, turnID: nil, issue: nil
             )
             try review.insert(db, onConflict: .ignore)
             return db.changesCount == 1 ? review : nil
+        }
+    }
+
+    func assignNewThread(_ stopID: String, threadID: UUID) throws {
+        try db.write { db in
+            try db.execute(
+                sql: "UPDATE reviews SET targetID = ? WHERE stopID = ? AND newThread AND state = ?",
+                arguments: [threadID.uuidString.lowercased(), stopID, ReviewState.sending.rawValue]
+            )
+            guard db.changesCount == 1 else { throw MonitorError("Yeni sohbetin inceleme kaydı etkin değil.") }
+        }
+    }
+
+    func recordNewTurn(_ stopID: String, turnID: String) throws {
+        try db.write { db in
+            try db.execute(
+                sql: "UPDATE reviews SET turnID = ?, state = ? WHERE stopID = ? AND newThread AND state = ?",
+                arguments: [turnID, ReviewState.started.rawValue, stopID, ReviewState.sending.rawValue]
+            )
+        }
+    }
+
+    func finishNewReview(_ stopID: String, state: ReviewState, turnID: String? = nil, issue: String? = nil) throws {
+        try db.write { db in
+            try db.execute(sql: """
+                UPDATE reviews SET state = ?, turnID = COALESCE(?, turnID), issue = ?
+                WHERE stopID = ? AND newThread AND state IN (?, ?)
+                """, arguments: [
+                    state.rawValue, turnID, issue, stopID, ReviewState.sending.rawValue, ReviewState.started.rawValue,
+                ])
         }
     }
 
@@ -188,8 +227,14 @@ public final class MonitorStore: Sendable {
     public func resolveInterruptedSends() throws {
         try db.write { db in
             try db.execute(
-                sql: "UPDATE reviews SET state = ? WHERE state = ? AND createdAt < ?",
-                arguments: [ReviewState.unknown.rawValue, ReviewState.sending.rawValue, Date.now.addingTimeInterval(-60)]
+                sql: """
+                    UPDATE reviews SET state = ? WHERE (state = ? AND createdAt < ?)
+                    OR (newThread AND state = ? AND createdAt < ?)
+                    """,
+                arguments: [
+                    ReviewState.unknown.rawValue, ReviewState.sending.rawValue, Date.now.addingTimeInterval(-60),
+                    ReviewState.started.rawValue, Date.now.addingTimeInterval(-1_260),
+                ]
             )
         }
     }
@@ -204,7 +249,10 @@ public final class MonitorStore: Sendable {
         try db.write { db in
             let allowed = from.map(\.rawValue)
             try db.execute(
-                sql: "UPDATE reviews SET state = ?, issue = NULL WHERE stopID = ? AND state IN (\(databaseQuestionMarks(count: allowed.count)))",
+                sql: """
+                    UPDATE reviews SET state = ?, issue = NULL
+                    WHERE stopID = ? AND NOT newThread AND state IN (\(databaseQuestionMarks(count: allowed.count)))
+                    """,
                 arguments: StatementArguments([state.rawValue, stopID] + allowed)
             )
         }

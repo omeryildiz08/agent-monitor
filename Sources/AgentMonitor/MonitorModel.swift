@@ -3,6 +3,11 @@ import MonitorCore
 import SwiftUI
 import UserNotifications
 
+enum ReviewDestination {
+    case existing(UUID)
+    case new
+}
+
 @MainActor
 @Observable
 final class MonitorModel {
@@ -131,15 +136,35 @@ final class MonitorModel {
 
     func isSending(_ id: String) -> Bool { sending.contains(id) }
 
-    func send(stop: ClaudeStop, target: UUID, preview: GitContext, scope: ReviewScope) async throws {
+    func codexThreads(repo: GitContext, cwd: String, cursor: String?) async throws -> CodexThreadPage {
+        let options = options
+        return try await Task.detached(priority: .userInitiated) {
+            try CodexClient(options: options).threads(repo: repo, cwd: cwd, cursor: cursor)
+        }.value
+    }
+
+    func openCodex(threadID: UUID) {
+        guard let url = CodexThread.vscodeURL(for: threadID), NSWorkspace.shared.open(url) else {
+            feedback = "Codex sohbeti açılamadı. VS Code penceresindeki Codex geçmişini kontrol et."
+            return
+        }
+    }
+
+    func send(stop: ClaudeStop, target: ReviewDestination, preview: GitContext, scope: ReviewScope) async throws {
         guard let store else { throw MonitorError("Yerel kayıtlar hazır değil.") }
         guard sending.insert(stop.id).inserted else { return }
         defer { sending.remove(stop.id) }
         let dispatch = ReviewDispatch(store: store, options: options)
-        _ = try await Task.detached(priority: .userInitiated) {
-            try dispatch.send(stop: stop, target: target, preview: preview, scope: scope)
+        let sent = try await Task.detached(priority: .userInitiated) {
+            switch target {
+            case .existing(let id): try dispatch.send(stop: stop, target: id, preview: preview, scope: scope)
+            case .new: try dispatch.sendNew(stop: stop, preview: preview, scope: scope)
+            }
         }.value
         try refresh()
+        if sent, case .existing(let id) = target, activity(stop.id)?.review?.state == .queued {
+            openCodex(threadID: id)
+        }
     }
 
     func confirm(_ id: String, state: ReviewState) throws {

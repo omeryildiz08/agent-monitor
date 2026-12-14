@@ -182,13 +182,27 @@ struct ReviewView: View {
     let model: MonitorModel
     let stop: ClaudeStop
     @State private var git: GitContext?
-    @State private var target = ""
+    @State private var mode: DestinationMode = .existing
+    @State private var targetID: UUID?
+    @State private var threads: [CodexThread] = []
+    @State private var nextCursor: String?
+    @State private var historyError: String?
+    @State private var loadingHistory = false
     @State private var scope: ReviewScope = .workingTree
     @State private var error: String?
     @State private var loading = false
 
     private var review: StoredReview? { model.activity(stop.id)?.review }
-    private var targetID: UUID? { UUID(uuidString: target.trimmingCharacters(in: .whitespacesAndNewlines)) }
+    private var destination: ReviewDestination? {
+        switch mode {
+        case .existing: targetID.map(ReviewDestination.existing)
+        case .new: .new
+        }
+    }
+
+    private enum DestinationMode: Hashable {
+        case existing, new
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -218,7 +232,11 @@ struct ReviewView: View {
         .padding(20)
         .frame(width: 450)
         .fixedSize(horizontal: false, vertical: true)
-        .task { if review == nil { await loadGit() } }
+        .task {
+            guard review == nil else { return }
+            await loadGit()
+            await loadThreads()
+        }
     }
 
     private var form: some View {
@@ -241,21 +259,72 @@ struct ReviewView: View {
                 Text(scope.detail).font(.callout).foregroundStyle(.secondary)
             }
 
-            VStack(alignment: .leading, spacing: 5) {
-                TextField("Codex oturum kimliği", text: $target, prompt: Text("Oturum UUID’sini yapıştır"))
-                    .textFieldStyle(.roundedBorder)
-                Text("VS Code’da aynı proje için açık olan Codex sohbetinin kimliğini gir.")
-                    .font(.callout).foregroundStyle(.secondary)
-            }
+            destinationPicker
             Divider()
             HStack {
                 Button("Kapat") { NSApp.keyWindow?.close() }
                     .keyboardShortcut(.cancelAction)
                 Spacer()
                 if model.isSending(stop.id) { ProgressView().controlSize(.small) }
-                Button("Kuyruğa gönder", action: send)
+                Button(mode == .new ? "Yeni sohbette incele" : "Kuyruğa gönder", action: send)
                     .buttonStyle(.borderedProminent)
-                    .disabled(targetID == nil || git == nil || model.isSending(stop.id) || (scope == .lastCommit && git?.head == nil))
+                    .disabled(destination == nil || git == nil || model.isSending(stop.id) || (scope == .lastCommit && git?.head == nil))
+            }
+        }
+    }
+
+    private var destinationPicker: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Picker("Codex hedefi", selection: $mode) {
+                Text("Geçmiş sohbet").tag(DestinationMode.existing)
+                Text("Yeni sohbet").tag(DestinationMode.new)
+            }
+            .pickerStyle(.segmented)
+
+            if mode == .new {
+                Text("İnceleme, bu çalışma ağacında ayrı ve salt okunur bir Codex sohbetinde çalışır.")
+                    .font(.callout).foregroundStyle(.secondary)
+            } else {
+                historyPicker
+            }
+        }
+    }
+
+    private var historyPicker: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if !threads.isEmpty {
+                Picker("Sohbet", selection: $targetID) {
+                    Text("Sohbet seç").tag(nil as UUID?)
+                    ForEach(threads) { thread in
+                        Text("\(thread.title) · \(thread.lastActivity.formatted(.dateTime.day().month().hour().minute()))")
+                            .tag(Optional(thread.id))
+                    }
+                }
+            } else if !loadingHistory && historyError == nil && git != nil {
+                Text("Bu çalışma ağacında kayıtlı Codex sohbeti yok.")
+                    .font(.callout).foregroundStyle(.secondary)
+            }
+
+            if let historyError {
+                Label(historyError, systemImage: "exclamationmark.circle")
+                    .font(.callout).foregroundStyle(.orange)
+            }
+
+            HStack {
+                if loadingHistory {
+                    ProgressView("Sohbetler yükleniyor…").controlSize(.small)
+                } else if git != nil {
+                    Button("Yenile", systemImage: "arrow.clockwise") {
+                        Task { await loadThreads() }
+                    }
+                    .buttonStyle(.borderless)
+                    if let nextCursor {
+                        Button("Daha eski sohbetler") {
+                            Task { await loadThreads(cursor: nextCursor) }
+                        }
+                        .buttonStyle(.borderless)
+                    }
+                }
             }
         }
     }
@@ -265,29 +334,67 @@ struct ReviewView: View {
             metadata("Repo", review.repository)
             metadata("Branch", review.branch)
             metadata("Kapsam", review.scope.title)
-            metadata("Codex oturumu", review.targetID)
+            metadata("Hedef", review.newThread ? "Yeni Codex sohbeti" : "Mevcut Codex sohbeti")
             metadata("Review referansı", review.reference)
 
-            switch review.state {
-            case .sending:
-                ProgressView("Codex kuyruk onayı bekleniyor…").controlSize(.small)
-            case .queued, .unknown:
-                Text("VS Code sohbetinde aynı review referansını gördüğünde teslimatı doğrula.")
-                    .font(.callout).foregroundStyle(.secondary)
-                if let issue = review.issue {
-                    Text(issue).font(.callout).foregroundStyle(.orange).textSelection(.enabled)
+            if review.newThread {
+                newReviewStatus(review)
+            } else {
+                existingReviewStatus(review)
+            }
+
+            if let issue = review.issue {
+                Text(issue).font(.callout).foregroundStyle(.orange).textSelection(.enabled)
+            }
+
+            if let id = review.targetThreadID, !review.newThread || !model.isSending(stop.id) {
+                Button("Sohbeti VS Code’da aç", systemImage: "arrow.up.right") {
+                    model.openCodex(threadID: id)
                 }
-                Button("İsteği VS Code’da gördüm") { confirm(.visible) }
-                    .buttonStyle(.borderedProminent)
-            case .visible:
-                Text("Codex bu istek için çalışmaya başladığında durumu doğrula.")
-                    .font(.callout).foregroundStyle(.secondary)
-                Button("Review’ın başladığını gördüm") { confirm(.started) }
-                    .buttonStyle(.borderedProminent)
-            case .started:
-                Label("Başlangıcı VS Code’da doğruladın.", systemImage: "checkmark.circle.fill")
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func newReviewStatus(_ review: StoredReview) -> some View {
+        switch review.state {
+        case .sending:
+            ProgressView("Yeni Codex sohbeti açılıyor…").controlSize(.small)
+        case .started:
+            if model.isSending(stop.id) {
+                ProgressView("Codex bu oturumda inceleme yapıyor…").controlSize(.small)
+            } else {
+                Text("Başlatılan incelemenin güncel durumunu Codex sohbetinden kontrol et.")
                     .font(.callout).foregroundStyle(.secondary)
             }
+        case .completed:
+            Label("İnceleme hazır.", systemImage: "checkmark.circle.fill")
+                .font(.callout).foregroundStyle(.secondary)
+        case .failed, .unknown, .queued, .visible:
+            EmptyView()
+        }
+    }
+
+    @ViewBuilder
+    private func existingReviewStatus(_ review: StoredReview) -> some View {
+        switch review.state {
+        case .sending:
+            ProgressView("Codex kuyruk onayı bekleniyor…").controlSize(.small)
+        case .queued, .unknown:
+            Text("Aynı review referansını Codex sohbetinde gördüğünde teslimatı doğrula.")
+                .font(.callout).foregroundStyle(.secondary)
+            Button("İsteği VS Code’da gördüm") { confirm(.visible) }
+                .buttonStyle(.borderedProminent)
+        case .visible:
+            Text("Codex bu istek için çalışmaya başladığında durumu doğrula.")
+                .font(.callout).foregroundStyle(.secondary)
+            Button("Review’ın başladığını gördüm") { confirm(.started) }
+                .buttonStyle(.borderedProminent)
+        case .started:
+            Label("Başlangıcı VS Code’da doğruladın.", systemImage: "checkmark.circle.fill")
+                .font(.callout).foregroundStyle(.secondary)
+        case .completed, .failed:
+            EmptyView()
         }
     }
 
@@ -314,19 +421,42 @@ struct ReviewView: View {
         }
     }
 
+    private func loadThreads(cursor: String? = nil) async {
+        guard let git, !loadingHistory else { return }
+        loadingHistory = true
+        defer { loadingHistory = false }
+        do {
+            let page = try await model.codexThreads(repo: git, cwd: stop.cwd, cursor: cursor)
+            guard !Task.isCancelled else { return }
+            if cursor == nil {
+                threads = page.threads
+                if !threads.contains(where: { $0.id == targetID }) { targetID = nil }
+            } else {
+                let known = Set(threads.map(\.id))
+                threads.append(contentsOf: page.threads.filter { !known.contains($0.id) })
+            }
+            nextCursor = page.nextCursor
+            historyError = nil
+        } catch {
+            historyError = error.localizedDescription
+        }
+    }
+
     private func send() {
-        guard let targetID, let git else { return }
+        guard let destination, let git else { return }
         let selectedScope = scope
         Task {
             do {
-                try await model.send(stop: stop, target: targetID, preview: git, scope: selectedScope)
+                try await model.send(stop: stop, target: destination, preview: git, scope: selectedScope)
                 error = nil
             } catch {
                 await loadGit()
+                if self.git?.root != git.root { await loadThreads() }
                 self.error = error.localizedDescription
             }
         }
     }
+
 }
 
 private struct ReviewBadge: View {
@@ -338,6 +468,8 @@ private struct ReviewBadge: View {
         case .queued: "Kuyruğa alındı"
         case .visible: "VS Code’da görüldü"
         case .started: "Review başladı"
+        case .completed: "Review tamamlandı"
+        case .failed: "Review hatası"
         case .unknown: "Teslimat belirsiz"
         }
     }
@@ -346,8 +478,8 @@ private struct ReviewBadge: View {
         switch state {
         case .visible: accent
         case .queued, .sending: .secondary
-        case .started: .green
-        case .unknown: .orange
+        case .started, .completed: .green
+        case .unknown, .failed: .orange
         }
     }
 

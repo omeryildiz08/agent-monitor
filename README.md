@@ -40,20 +40,29 @@ Eşzamanlı oturumları denemek için betiği ikinci kez çalıştır. Bir çal�
 
 ### Codex’e review gönder
 
-1. Geçici VS Code penceresinde bir Codex sohbeti aç.
-2. Codex’e `Sample.swift dosyasını değiştirmeden tek cümleyle açıkla.` yaz.
-3. Sohbet başlığındaki menüden **Copy Session ID** seçeneğini seç.
-4. Agent Monitor’de Claude yanıtı için **Review hazırla** düğmesine bas.
-5. Codex oturum kimliğini gir.
-6. Repo yolunu, `review-test` branch’ini ve inceleme kapsamını kontrol et.
-7. **Kuyruğa gönder** düğmesine bas.
-8. Açık Codex sohbetinde aynı `Agent Monitor · Review` referansını bul.
-9. **İsteği VS Code’da gördüm** düğmesine bas.
-10. Codex çalışmaya başlayınca **Review’ın başladığını gördüm** düğmesine bas.
+**Review hazırla** penceresinde repo yolunu, branch’i ve inceleme kapsamını kontrol et. Bildirimdeki **Codex’e gönder** eylemi de bu pencereyi açar. [Apple bildirim eylemleri](https://developer.apple.com/documentation/usernotifications/handling-notifications-and-notification-related-actions)
 
-Bildirimdeki **Codex’e gönder** eylemi aynı onay penceresini açar. macOS eylemleri gizlerse bildirimin **Seçenekler** menüsünü aç. [Apple bildirim eylemleri](https://developer.apple.com/documentation/usernotifications/handling-notifications-and-notification-related-actions)
+#### Geçmiş sohbet
 
-Kuyruk, hedef sohbetin modelini ve izinlerini kullanır. Agent Monitor, kurulu VS Code uzantılarındaki en yeni ARM64 Codex CLI dosyasını seçer. Başka kurulum için `--codex-cli /mutlak/yol/codex` ver. Ortak bir yerel App Server kullanıyorsan `--codex-socket /mutlak/yol.sock` ver. [Codex CLI kuyruk komutu](https://learn.chatgpt.com/docs/developer-commands?surface=cli#codex-queue)
+1. **Geçmiş sohbet** seçeneğini aç.
+2. Codex geçmişinden aynı çalışma alanına ait sohbeti seç.
+3. **Kuyruğa gönder** düğmesine bas.
+4. Açılan VS Code sohbetinde review referansını bul.
+5. Referansı gördüğünde **İsteği VS Code’da gördüm** düğmesine bas.
+6. Codex çalışmaya başlayınca **Review’ın başladığını gördüm** düğmesine bas.
+
+Sohbet listesi, aynı Git çalışma ağacının kökünde veya Claude oturumunun çalışma klasöründe kayıtlı sohbetleri gösterir. Daha geriye gitmek için **Daha eski sohbetler** düğmesini kullan. Kuyruk, seçilen sohbetin modelini ve izinlerini kullanır. [Codex sohbet listesi](https://learn.chatgpt.com/docs/app-server#list-threads-with-pagination--filters), [Codex CLI kuyruk komutu](https://learn.chatgpt.com/docs/developer-commands?surface=cli#codex-queue)
+
+#### Yeni sohbet
+
+1. **Yeni sohbet** seçeneğini seç.
+2. **Yeni sohbette incele** düğmesine bas.
+3. İnceleme tamamlanana kadar Agent Monitor’ü açık tut.
+4. **Sohbeti VS Code’da aç** düğmesine bas.
+
+Agent Monitor, yeni sohbeti repo klasöründe salt okunur izinlerle oluşturur. İlk inceleme turunun başlangıcını ve sonucunu Codex App Server olaylarından kaydeder. [Codex App Server](https://learn.chatgpt.com/docs/app-server#start-or-resume-a-thread)
+
+Agent Monitor, kurulu VS Code uzantılarındaki en yeni ARM64 Codex CLI dosyasını seçer. Başka kurulum için `--codex-cli /mutlak/yol/codex` ver. Ortak bir yerel App Server kullanıyorsan `--codex-socket /mutlak/yol.sock` ver.
 
 ## Durumlar ve yerel veri
 
@@ -61,7 +70,8 @@ Kuyruk, hedef sohbetin modelini ve izinlerini kullanır. Agent Monitor, kurulu V
 - **Yanıt hazır** ana oturumdaki bir yanıt turu tamamlanınca görünür.
 - **Kesildi**, **Hata** ve **Oturum kapandı** ilgili hook olaylarıyla görünür.
 - **Kuyruğa alındı** Codex CLI seçilen sohbet için bir kuyruk kaydı döndürünce görünür.
-- **VS Code’da görüldü** ve **Review başladı** kullanıcının ayrı doğrulamalarını kaydeder.
+- **VS Code’da görüldü** ve **Review başladı** mevcut sohbetlerde kullanıcının ayrı doğrulamalarını kaydeder.
+- **Review tamamlandı** yeni sohbetin inceleme turu tamamlandığında görünür.
 - **Teslimat belirsiz** kuyruk onayı doğrulanamadığında görünür. Codex sohbetini kontrol et.
 
 Varsayılan veritabanı `~/Library/Application Support/Agent Monitor/monitor.sqlite` yolundadır. Hook’lar oturum kimliğini, çalışma klasörünü, istemciyi, olay türünü ve zamanı işler. Yanıt metni ve kullanıcı isteği veritabanına yazılmaz. Aynı Stop olayını birleştirmek için yanıtın SHA-256 parmak izi ve varsa kullanıcı turu kimliği kullanılır. Oturum kimliği, aynı çalışma klasöründeki oturumları birbirinden ayırır. [Claude Code olayları](https://code.claude.com/docs/en/hooks#hook-lifecycle)
