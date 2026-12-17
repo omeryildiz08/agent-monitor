@@ -31,6 +31,8 @@ public struct CodexSessionEvent: Sendable {
     let turnID: String?
     let tool: String?
     let resolvesWaiting: Bool
+    /// Codex’in onay isteği. Hook bu olayda hiçbir çıktı vermemeli.
+    public let isPermissionRequest: Bool
 
     public static func decode(_ bytes: Data, originator: String? = nil, now: Date = .now) throws -> Self? {
         let payload = try JSONDecoder().decode(Payload.self, from: bytes)
@@ -55,10 +57,14 @@ public struct CodexSessionEvent: Sendable {
         } else {
             completion = nil
         }
+        // "Approve for me" açıkken isteği kullanıcı değil Codex’in otomatik incelemesi karara bağlar.
+        let automatic = kind == .permission
+            && payload.transcriptPath.flatMap(CodexTranscript.approvalsReviewer(in:)).map { $0 != "user" } == true
         return Self(
             sessionID: AgentSessionID(provider: .codex, nativeID: identity), cwd: cwd,
-            surface: surface, state: kind.state, observedAt: now, completion: completion, turnID: payload.turnID,
-            tool: payload.toolName, resolvesWaiting: kind == .tool
+            surface: surface, state: automatic ? .running : kind.state, observedAt: now, completion: completion,
+            turnID: payload.turnID, tool: payload.toolName, resolvesWaiting: kind == .tool || automatic,
+            isPermissionRequest: kind == .permission
         )
     }
 
@@ -69,14 +75,48 @@ public struct CodexSessionEvent: Sendable {
         let cwd: String?
         let source: String?
         let toolName: String?
+        let transcriptPath: String?
 
         enum CodingKeys: String, CodingKey {
             case hookEventName = "hook_event_name"
             case sessionID = "session_id"
             case turnID = "turn_id"
             case toolName = "tool_name"
+            case transcriptPath = "transcript_path"
             case cwd, source
         }
+    }
+}
+
+enum CodexTranscript {
+    private static let marker = Data(#""approvals_reviewer":""#.utf8)
+
+    /// Oturum kaydındaki en son onay sorumlusu: kullanıcı için "user", otomatik inceleme için "auto_review".
+    /// Ayar sohbet sırasında değişebilir. Kayıt sondan geriye doğru parça parça okunur.
+    static func approvalsReviewer(in path: String) -> String? {
+        let url = URL(fileURLWithPath: path)
+        guard path.hasPrefix("/"), url.pathExtension == "jsonl",
+              let handle = try? FileHandle(forReadingFrom: url),
+              var end = try? handle.seekToEnd() else { return nil }
+        defer { try? handle.close() }
+        let chunk: UInt64 = 1_048_576
+        let budget: UInt64 = 64 * chunk
+        var scanned: UInt64 = 0
+        while end > 0 && scanned < budget {
+            let start = end > chunk ? end - chunk : 0
+            // Parçalar örtüşür. Böylece sınıra denk gelen değer kaçmaz.
+            let stop = scanned == 0 ? end : end + 64
+            guard (try? handle.seek(toOffset: start)) != nil,
+                  let data = try? handle.read(upToCount: Int(stop - start)) else { return nil }
+            if let found = data.range(of: marker, options: .backwards) {
+                let value = data[found.upperBound...].prefix { $0 != UInt8(ascii: "\"") && $0 != 10 }
+                let text = String(decoding: value, as: UTF8.self)
+                return text.isEmpty ? nil : text
+            }
+            scanned += end - start
+            end = start
+        }
+        return nil
     }
 }
 

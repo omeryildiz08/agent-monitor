@@ -431,6 +431,61 @@ struct MonitorTests {
         #expect(try store.lastEvent(from: .claude) == nil)
     }
 
+    @Test func codexAutoReviewIsNotReportedAsWaitingForTheUser() throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let store = try MonitorStore(directory: fixture.data)
+        let transcript = fixture.root.appending(path: "rollout.jsonl")
+        let time = Date(timeIntervalSince1970: 1_700_000_000)
+        func write(_ reviewers: [String], padding: Int = 0) throws {
+            var text = ""
+            for reviewer in reviewers {
+                text += #"{"type":"turn_context","payload":{"approval_policy":"on-request","approvals_reviewer":"\#(reviewer)"}}"# + "\n"
+            }
+            // Araç çıktısındaki kaçışlı metin ayar sayılmaz.
+            text += #"{"type":"response_item","payload":{"output":"{\"approvals_reviewer\":\"user\"}"}}"# + "\n"
+            text += String(repeating: #"{"type":"event_msg","payload":{"text":"uzun çıktı"}}"# + "\n", count: padding)
+            try Data(text.utf8).write(to: transcript)
+        }
+        func send(_ kind: String, _ offset: Double, transcript path: String? = nil) throws -> CodexSessionEvent {
+            var payload: [String: Any] = [
+                "hook_event_name": kind, "session_id": fixture.session.uuidString, "turn_id": "turn",
+                "cwd": fixture.repo.path, "tool_name": "Bash",
+            ]
+            payload["transcript_path"] = path ?? transcript.path
+            let event = try #require(try CodexSessionEvent.decode(JSONSerialization.data(withJSONObject: payload), now: time + offset))
+            try store.ingest(event)
+            return event
+        }
+        func state() throws -> AgentSessionState? { try store.sessions().first?.state }
+
+        _ = try send("UserPromptSubmit", 0)
+        // Approve for me: Codex’in otomatik incelemesi karar verir.
+        try write(["user", "auto_review"], padding: 30_000)
+        let automatic = try send("PermissionRequest", 1)
+        #expect(automatic.isPermissionRequest)
+        #expect(try state() == .running)
+        #expect(try store.unnotifiedWaiting().isEmpty)
+        // Uzun komut sürerken bile oturum hareketli sayılır.
+        #expect(try store.unnotifiedStalled(at: time + 1 + AgentSession.stallInterval - 1).isEmpty)
+
+        // Ayar sohbet sırasında kullanıcıya döndü.
+        try write(["auto_review", "user"])
+        _ = try send("PermissionRequest", 2)
+        #expect(try state() == .waiting)
+        #expect(try store.unnotifiedWaiting().count == 1)
+        _ = try send("PostToolUse", 3)
+        #expect(try state() == .running)
+
+        // Ayar okunamıyorsa kullanıcıya sormak güvenli varsayımdır.
+        _ = try send("PermissionRequest", 4, transcript: fixture.root.appending(path: "yok.jsonl").path)
+        #expect(try state() == .waiting)
+        _ = try send("PostToolUse", 5)
+        try Data("bozuk".utf8).write(to: transcript)
+        _ = try send("PermissionRequest", 6)
+        #expect(try state() == .waiting)
+    }
+
     @Test func permissionHookLeavesTheDecisionToTheUser() throws {
         let fixture = try Fixture()
         defer { fixture.remove() }

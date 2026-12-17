@@ -19,7 +19,7 @@ enum Hook {
                     let store = try MonitorStore(directory: options.dataDirectory)
                     try store.ingest(event)
                     // Onay akışında boş çıktı, kararı tamamen Codex’e ve kullanıcıya bırakır.
-                    if event.state == .waiting { return }
+                    if event.isPermissionRequest { return }
                 }
                 print("{}")
                 return
