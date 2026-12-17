@@ -159,6 +159,16 @@ public final class MonitorStore: Sendable {
                 table.primaryKey(["provider", "windowID"])
             }
         }
+        migrator.registerMigration("engaged-sessions") { db in
+            try db.alter(table: "agentSessions") { table in
+                table.add(column: "engaged", .boolean).notNull().defaults(to: false)
+            }
+            // Hiç mesaj almamış, yalnızca açılıp kapanan sohbetler listede yer kaplamaz.
+            try db.execute(sql: """
+                UPDATE agentSessions SET engaged = 1
+                WHERE lastStopID IS NOT NULL OR turnID IS NOT NULL OR state NOT IN ('opened', 'ended')
+                """)
+        }
         try migrator.migrate(db)
     }
 
@@ -314,7 +324,7 @@ public final class MonitorStore: Sendable {
     public func sessions() throws -> [AgentSession] {
         try db.read { db in
             let rows = try Row.fetchAll(db, sql: """
-                SELECT * FROM agentSessions WHERE dismissedAt IS NULL
+                SELECT * FROM agentSessions WHERE dismissedAt IS NULL AND engaged
                 ORDER BY (state = 'ended'), (state = 'waiting') DESC, observedAt DESC LIMIT 60
                 """)
             return try rows.compactMap { try Self.session(from: $0, in: db) }
@@ -611,19 +621,21 @@ public final class MonitorStore: Sendable {
         state: AgentSessionState, observedAt: Date, stopID: String?, turnID: String? = nil, waitingTool: String? = nil
     ) throws {
         try db.execute(sql: """
-            INSERT INTO agentSessions (provider, nativeID, surface, cwd, state, observedAt, lastStopID, turnID, waitingTool, activityAt)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO agentSessions (provider, nativeID, surface, cwd, state, observedAt, lastStopID, turnID, waitingTool, activityAt, engaged)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT (provider, nativeID) DO UPDATE SET
                 surface = CASE WHEN excluded.surface = 'unknown' THEN agentSessions.surface ELSE excluded.surface END,
                 cwd = excluded.cwd, state = excluded.state, observedAt = excluded.observedAt,
                 lastStopID = COALESCE(excluded.lastStopID, agentSessions.lastStopID), turnID = excluded.turnID,
                 waitingTool = excluded.waitingTool, waitingNotifiedAt = NULL,
                 activityAt = excluded.activityAt, stalledNotifiedAt = NULL,
+                engaged = agentSessions.engaged OR excluded.engaged,
                 dismissedAt = CASE WHEN excluded.state IN ('running', 'waiting') THEN NULL ELSE agentSessions.dismissedAt END
             WHERE excluded.observedAt >= agentSessions.observedAt
             """, arguments: [
                 id.provider.rawValue, id.nativeID, surface.rawValue,
                 cwd, state.rawValue, observedAt, stopID, turnID, state == .waiting ? waitingTool : nil, observedAt,
+                state != .opened && state != .ended,
             ])
     }
 

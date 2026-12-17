@@ -204,6 +204,7 @@ struct MonitorTests {
 
         try store.ingest(event("SessionStart", first.session, first.repo, "claude-vscode", 0))
         try store.ingest(event("SessionStart", extraSession, first.repo, "cli", 1))
+        try store.ingest(event("UserPromptSubmit", extraSession, first.repo, "cli", 1.5))
         try store.ingest(event("UserPromptSubmit", second.session, second.repo, "claude-vscode", 2))
         let completed = try event("Stop", first.session, first.repo, "claude-vscode", 3)
         try store.ingest(completed)
@@ -350,6 +351,55 @@ struct MonitorTests {
         try store.dismiss(session.id)
         try send("PermissionRequest", fixture.session, 7, tool: "Bash")
         #expect(try visible() == [first])
+    }
+
+    @Test func dismissedOrUnusedSessionsReturnOnlyForTheUser() throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let store = try MonitorStore(directory: fixture.data)
+        let time = Date(timeIntervalSince1970: 1_700_000_000)
+        let unused = UUID()
+        func claude(_ kind: String, _ id: UUID, _ offset: Double, tool: String? = nil) throws {
+            try store.ingest(fixture.claudeEvent(kind, id, at: time + offset, tool: tool))
+        }
+        func codex(_ kind: String, _ offset: Double, transcript: String? = nil) throws {
+            var payload: [String: Any] = [
+                "hook_event_name": kind, "session_id": fixture.session.uuidString, "turn_id": "turn-\(offset)",
+                "cwd": fixture.repo.path, "tool_name": "Bash", "source": "resume",
+            ]
+            payload["transcript_path"] = transcript
+            try store.ingest(#require(try CodexSessionEvent.decode(JSONSerialization.data(withJSONObject: payload), now: time + offset)))
+        }
+        func visible() throws -> [String] { try store.sessions().map { "\($0.id.provider.rawValue):\($0.state.rawValue)" } }
+
+        // Açılıp mesaj almadan kapanan sohbet yer kaplamaz.
+        try claude("SessionStart", unused, 0)
+        try claude("SessionEnd", unused, 1)
+        try codex("SessionStart", 0)
+        #expect(try visible().isEmpty)
+
+        let auto = fixture.root.appending(path: "auto.jsonl")
+        try Data(#"{"payload":{"approvals_reviewer":"auto_review"}}"#.utf8).write(to: auto)
+        try codex("UserPromptSubmit", 2)
+        try codex("Stop", 3)
+        #expect(try visible() == ["codex:responseReady"])
+        try store.dismiss(#require(try store.sessions().first).id)
+
+        // Kullanıcıya ihtiyaç duymayan hiçbir olay kaldırılan satırı geri getirmez.
+        try codex("SessionStart", 4)
+        try codex("PostToolUse", 5)
+        try codex("PermissionRequest", 6, transcript: auto.path)
+        try codex("Interrupt", 7)
+        try codex("Stop", 8)
+        try codex("SessionEnd", 9)
+        #expect(try visible().isEmpty)
+        // Gerçek bir onay isteği veya yeni mesaj geri getirir.
+        try codex("PermissionRequest", 10)
+        #expect(try visible() == ["codex:waiting"])
+        try codex("Stop", 11)
+        try store.dismiss(#require(try store.sessions().first).id)
+        try codex("UserPromptSubmit", 12)
+        #expect(try visible() == ["codex:running"])
     }
 
     @Test func claudeDecisionIsNotifiedOnceAndClosedByItsOwnTool() throws {
